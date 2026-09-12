@@ -1,0 +1,12 @@
+{
+  "target_deck": "KenJapaneseMining",
+  "include_subdecks": true,
+  "field_name": "SentenceAudio",
+  "target_lufs": -32.0,
+  "true_peak": -1.5,
+  "target_lra": 7.0,
+  "auto_process_new_audio": true,
+  "backup_originals": true,
+  "ffmpeg_path": "ffmpeg",
+  "delay_ms": 1000
+}
