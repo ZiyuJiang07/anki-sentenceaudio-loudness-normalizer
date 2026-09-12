@@ -48,11 +48,21 @@ _settings_dialog = None
 
 def get_config() -> dict:
     config = mw.addonManager.getConfig(__name__) or {}
+
+    raw_lufs = config.get("target_lufs")
+    if raw_lufs is None or str(raw_lufs).strip() == "":
+        target_lufs = None
+    else:
+        try:
+            target_lufs = float(raw_lufs)
+        except (TypeError, ValueError):
+            target_lufs = None
+
     return {
-        "target_deck": str(config.get("target_deck", "KenJapaneseMining")),
+        "target_deck": str(config.get("target_deck") or ""),
         "include_subdecks": bool(config.get("include_subdecks", True)),
-        "field_name": str(config.get("field_name", "SentenceAudio")),
-        "target_lufs": float(config.get("target_lufs", -32.0)),
+        "field_name": str(config.get("field_name") or ""),
+        "target_lufs": target_lufs,
         "true_peak": float(config.get("true_peak", -1.5)),
         "target_lra": float(config.get("target_lra", 7.0)),
         "auto_process_new_audio": bool(config.get("auto_process_new_audio", True)),
@@ -60,6 +70,14 @@ def get_config() -> dict:
         "ffmpeg_path": str(config.get("ffmpeg_path", "ffmpeg")),
         "delay_ms": int(config.get("delay_ms", 1000)),
     }
+
+
+def processing_config_ready(config: dict) -> bool:
+    return bool(
+        config["target_deck"].strip()
+        and config["field_name"].strip()
+        and config["target_lufs"] is not None
+    )
 
 
 def write_config(config: dict) -> None:
@@ -203,6 +221,10 @@ def normalize_audio(ffmpeg: str, original_path: Path, output_path: Path, config:
 
 def process_files_worker(filenames: Iterable[str], media_dir: Path, config: dict) -> dict:
     ensure_user_dirs()
+
+    if not processing_config_ready(config):
+        raise RuntimeError("插件尚未完成配置：请设置目标牌组、音频字段和目标 LUFS。")
+
     ffmpeg = resolve_ffmpeg(config["ffmpeg_path"])
     if not ffmpeg:
         raise RuntimeError("找不到 FFmpeg。请在插件设置中选择 ffmpeg.exe。")
@@ -312,7 +334,7 @@ def schedule_files_from_hook(filenames: set[str]) -> None:
 
 def on_note_will_be_added(col: Collection, note, deck_id) -> None:
     config = get_config()
-    if not config["auto_process_new_audio"]:
+    if not config["auto_process_new_audio"] or not processing_config_ready(config):
         return
     try:
         deck_name = col.decks.name(deck_id)
@@ -326,7 +348,7 @@ def on_note_will_flush(note) -> None:
     if not getattr(note, "id", 0):
         return
     config = get_config()
-    if not config["auto_process_new_audio"]:
+    if not config["auto_process_new_audio"] or not processing_config_ready(config):
         return
     col = getattr(note, "col", None)
     if col is None:
@@ -362,6 +384,12 @@ def process_existing_now() -> None:
     config = get_config()
     if not config["target_deck"].strip():
         showWarning("请先在插件设置中选择目标牌组。")
+        return
+    if not config["field_name"].strip():
+        showWarning("请先在插件设置中选择音频字段。")
+        return
+    if config["target_lufs"] is None:
+        showWarning("请先在插件设置中填写目标 LUFS。")
         return
     if not resolve_ffmpeg(config["ffmpeg_path"]):
         showWarning("找不到 FFmpeg。请在插件设置中选择 ffmpeg.exe。")
@@ -441,12 +469,9 @@ class SettingsDialog(QDialog):
         self.field_combo.addItems(all_field_names())
         form.addRow("音频字段：", self.field_combo)
 
-        self.lufs_spin = QDoubleSpinBox()
-        self.lufs_spin.setRange(-70.0, -5.0)
-        self.lufs_spin.setDecimals(1)
-        self.lufs_spin.setSingleStep(0.5)
-        self.lufs_spin.setSuffix(" LUFS")
-        form.addRow("目标响度：", self.lufs_spin)
+        self.lufs_edit = QLineEdit()
+        self.lufs_edit.setPlaceholderText("请输入目标 LUFS")
+        form.addRow("目标响度（LUFS）：", self.lufs_edit)
 
         self.true_peak_spin = QDoubleSpinBox()
         self.true_peak_spin.setRange(-20.0, 0.0)
@@ -509,7 +534,10 @@ class SettingsDialog(QDialog):
         self.deck_combo.setCurrentText(self._config["target_deck"])
         self.include_subdecks.setChecked(self._config["include_subdecks"])
         self.field_combo.setCurrentText(self._config["field_name"])
-        self.lufs_spin.setValue(self._config["target_lufs"])
+        if self._config["target_lufs"] is None:
+            self.lufs_edit.setText("")
+        else:
+            self.lufs_edit.setText(str(self._config["target_lufs"]))
         self.true_peak_spin.setValue(self._config["true_peak"])
         self.lra_spin.setValue(self._config["target_lra"])
         self.auto_process.setChecked(self._config["auto_process_new_audio"])
@@ -537,31 +565,52 @@ class SettingsDialog(QDialog):
         resolved = resolve_ffmpeg(self.ffmpeg_edit.text() or self._config["ffmpeg_path"])
         self.ffmpeg_status.setText(f"已找到：{resolved}" if resolved else "未找到 FFmpeg。可点击“浏览…”手动选择 ffmpeg.exe。")
 
-    def _collect_values(self) -> dict:
+    def _save_config(self) -> bool:
+        target_deck = self.deck_combo.currentText().strip()
+        field_name = self.field_combo.currentText().strip()
+        raw_lufs = self.lufs_edit.text().strip()
+
+        if not target_deck:
+            showWarning("请选择或输入目标牌组。", parent=self)
+            return False
+
+        if not field_name:
+            showWarning("请选择或输入音频字段。", parent=self)
+            return False
+
+        if not raw_lufs:
+            showWarning("请输入目标 LUFS。", parent=self)
+            return False
+
+        try:
+            target_lufs = float(raw_lufs)
+        except ValueError:
+            showWarning("目标 LUFS 必须是数字。", parent=self)
+            return False
+
+        if not -70.0 <= target_lufs <= -5.0:
+            showWarning("目标 LUFS 必须在 -70.0 到 -5.0 之间。", parent=self)
+            return False
+
         config = dict(self._config)
         config.update({
-            "target_deck": self.deck_combo.currentText().strip(),
+            "target_deck": target_deck,
             "include_subdecks": self.include_subdecks.isChecked(),
-            "field_name": self.field_combo.currentText().strip(),
-            "target_lufs": float(self.lufs_spin.value()),
+            "field_name": field_name,
+            "target_lufs": target_lufs,
             "true_peak": float(self.true_peak_spin.value()),
             "target_lra": float(self.lra_spin.value()),
             "auto_process_new_audio": self.auto_process.isChecked(),
             "backup_originals": self.backup_originals.isChecked(),
             "ffmpeg_path": self.ffmpeg_edit.text().strip() or "ffmpeg",
         })
-        return config
 
-    def _save_config(self) -> bool:
-        config = self._collect_values()
-        if not config["target_deck"]:
-            showWarning("请选择或输入目标牌组。", parent=self)
-            return False
-        if not config["field_name"]:
-            showWarning("请选择或输入音频字段。", parent=self)
-            return False
         if not resolve_ffmpeg(config["ffmpeg_path"]):
-            showWarning("当前找不到 FFmpeg。可以先保存，但在路径有效前插件无法处理音频。", parent=self)
+            showWarning(
+                "当前找不到 FFmpeg。可以先保存，但在路径有效前插件无法处理音频。",
+                parent=self,
+            )
+
         write_config(config)
         self._config = config
         return True
@@ -589,12 +638,21 @@ def show_status() -> None:
     config = get_config()
     ffmpeg = resolve_ffmpeg(config["ffmpeg_path"])
     media_dir = mw.col.media.dir() if mw.col is not None else "（未打开集合）"
+
+    deck_text = config["target_deck"] or "未设置"
+    field_text = config["field_name"] or "未设置"
+    lufs_text = (
+        f'{config["target_lufs"]:.1f} LUFS'
+        if config["target_lufs"] is not None
+        else "未设置"
+    )
+
     showInfo(
         "SentenceAudio Loudness Normalizer\n\n"
-        f'目标牌组：{config["target_deck"]}\n'
+        f'目标牌组：{deck_text}\n'
         f'包含子牌组：{"是" if config["include_subdecks"] else "否"}\n'
-        f'字段：{config["field_name"]}\n'
-        f'目标响度：{config["target_lufs"]:.1f} LUFS\n'
+        f'字段：{field_text}\n'
+        f'目标响度：{lufs_text}\n'
         f'True Peak：{config["true_peak"]:.1f} dBTP\n'
         f'自动处理新音频：{"开启" if config["auto_process_new_audio"] else "关闭"}\n'
         f'FFmpeg：{ffmpeg or "未找到"}\n\n'

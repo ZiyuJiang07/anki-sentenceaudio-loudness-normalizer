@@ -11,3 +11,4 @@ Initial public release.
 - Automatic processing for newly added or updated notes.
 - Manual re-processing of existing audio.
 - Original-audio backup and processing-state tracking.
+- Deck, audio field, and target LUFS are intentionally unset by default.

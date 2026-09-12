@@ -1,13 +1,13 @@
 # SentenceAudio Loudness Normalizer
 
-An Anki add-on that normalizes audio referenced by a chosen note field (default: `SentenceAudio`) inside a chosen deck.
+An Anki add-on that normalizes audio referenced by a user-selected note field inside a user-selected deck.
 
-It was made for a workflow where sentence audio is mined from video with tools such as asbplayer, while word audio may come from a different source and therefore have a noticeably different loudness.
+It was made for workflows where sentence audio is mined from video with tools such as asbplayer, while other audio on the same card may come from a different source and therefore have a noticeably different loudness.
 
 ## Features
 
 - Choose a target deck from a graphical settings window.
-- Choose the audio field to process (default: `SentenceAudio`).
+- Choose the audio field to process.
 - Normalize audio with FFmpeg `loudnorm`.
 - Configurable target LUFS, True Peak, and LRA.
 - Optionally include subdecks.
@@ -17,19 +17,19 @@ It was made for a workflow where sentence audio is mined from video with tools s
 - Re-process from the original backup instead of repeatedly transcoding an already-normalized MP3.
 - Keep the processed audio under the original Anki media filename, so card templates do not need to change.
 
-## Default settings
+## Initial settings
 
 ```text
-Deck:          KenJapaneseMining
-Field:         SentenceAudio
-Target:        -32.0 LUFS
+Deck:          Not configured
+Field:         Not configured
+Target LUFS:   Not configured
 True Peak:     -1.5 dBTP
 LRA:           7.0 LU
 Auto process:  enabled
 Backups:       enabled
 ```
 
-The `-32.0 LUFS` default reflects the original workflow this add-on was written for. You should adjust it to your own listening preference and audio sources.
+The add-on does not process audio until the deck, audio field, and target LUFS have been configured by the user.
 
 ## Requirements
 
@@ -46,7 +46,7 @@ After installation:
 
 **Tools → SentenceAudio Loudness → Settings…**
 
-You can change the deck, field, target LUFS, True Peak, LRA, automatic processing, backup behavior, and FFmpeg path.
+Choose a deck, an audio field, and a target LUFS before processing audio. You can also configure True Peak, LRA, automatic processing, backup behavior, and the FFmpeg path.
 
 To apply a changed target loudness to cards that already exist, use:
 
