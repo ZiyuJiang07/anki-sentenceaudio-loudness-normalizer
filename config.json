@@ -1,7 +1,5 @@
 {
-  "target_deck": "",
-  "include_subdecks": true,
-  "field_name": "",
+  "deck_rules": null,
   "target_lufs": null,
   "true_peak": -1.5,
   "target_lra": 7.0,

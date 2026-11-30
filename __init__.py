@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
-import subprocess
+import tempfile
+from collections import defaultdict
 from pathlib import Path
-from typing import Iterable
+from statistics import median
 
 from anki import hooks
 from anki.collection import Collection
+from anki.utils import ids2str
 from aqt import mw
 from aqt.operations import QueryOp
 from aqt.qt import (
@@ -21,17 +24,23 @@ from aqt.qt import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
+    Qt,
+    QTableWidget,
+    QTableWidgetItem,
     QTimer,
     QUrl,
     QVBoxLayout,
     QWidget,
 )
 from aqt.utils import qconnect, showInfo, showWarning, tooltip
+
+from .audio import measure_audio, normalize_audio
 
 
 ADDON_DIR = Path(__file__).resolve().parent
@@ -40,7 +49,8 @@ BACKUP_DIR = USER_FILES_DIR / "original_sentence_audio"
 STATE_FILE = USER_FILES_DIR / "normalized_state.json"
 SOUND_RE = re.compile(r"\[sound:([^\]]+)\]", re.IGNORECASE)
 
-_pending_files: set[str] = set()
+_pending_files: dict[str, set[str]] = {}
+_pending_context: tuple[Collection, dict] | None = None
 _worker_running = False
 _pending_manual_notification = False
 _settings_dialog = None
@@ -49,21 +59,34 @@ _settings_dialog = None
 def get_config() -> dict:
     config = mw.addonManager.getConfig(__name__) or {}
 
-    raw_lufs = config.get("target_lufs")
-    if raw_lufs is None or str(raw_lufs).strip() == "":
+    try:
+        target_lufs = float(config.get("target_lufs"))
+    except (TypeError, ValueError):
         target_lufs = None
-    else:
-        try:
-            target_lufs = float(raw_lufs)
-        except (TypeError, ValueError):
-            target_lufs = None
+    if target_lufs is not None and not -70.0 <= target_lufs <= -5.0:
+        target_lufs = None
+
+    raw_rules = config.get("deck_rules")
+    if raw_rules is None:
+        deck = str(config.get("target_deck") or "").strip()
+        field = str(config.get("field_name") or "").strip()
+        raw_rules = {}
+        if deck or field:
+            raw_rules[deck] = {"field_name": field, "include_subdecks": config.get("include_subdecks", True)}
+    rules = {}
+    if isinstance(raw_rules, dict):
+        for deck, rule in raw_rules.items():
+            if isinstance(rule, dict):
+                rules[deck.strip()] = {
+                    "field_name": str(rule.get("field_name") or "").strip(),
+                    "reference_field": str(rule.get("reference_field") or "").strip(),
+                    "include_subdecks": bool(rule.get("include_subdecks", False)),
+                }
 
     return {
-        "target_deck": str(config.get("target_deck") or ""),
-        "include_subdecks": bool(config.get("include_subdecks", True)),
-        "field_name": str(config.get("field_name") or ""),
+        "deck_rules": rules,
         "target_lufs": target_lufs,
-        "true_peak": float(config.get("true_peak", -1.5)),
+        "true_peak": max(-9.0, min(0.0, float(config.get("true_peak", -1.5)))),
         "target_lra": float(config.get("target_lra", 7.0)),
         "auto_process_new_audio": bool(config.get("auto_process_new_audio", True)),
         "backup_originals": bool(config.get("backup_originals", True)),
@@ -73,10 +96,8 @@ def get_config() -> dict:
 
 
 def processing_config_ready(config: dict) -> bool:
-    return bool(
-        config["target_deck"].strip()
-        and config["field_name"].strip()
-        and config["target_lufs"] is not None
+    return config["target_lufs"] is not None and any(
+        deck and rule["field_name"] for deck, rule in config["deck_rules"].items()
     )
 
 
@@ -94,8 +115,9 @@ def load_state() -> dict:
     if not STATE_FILE.exists():
         return {}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
         return {}
 
 
@@ -107,38 +129,30 @@ def save_state(state: dict) -> None:
 
 
 def extract_audio_files(value: str) -> set[str]:
-    return {m.group(1) for m in SOUND_RE.finditer(value or "")}
+    return {
+        name for name in SOUND_RE.findall(value or "")
+        if name not in (".", "..") and not any(char in name for char in ("/", "\\", ":", "\0"))
+    }
 
 
 def field_audio_files(note, field_name: str) -> set[str]:
-    try:
-        if field_name not in note.keys():
-            return set()
-        return extract_audio_files(note[field_name])
-    except Exception:
-        return set()
+    return extract_audio_files(note[field_name]) if field_name and field_name in note else set()
 
 
-def deck_matches(deck_name: str, config: dict) -> bool:
-    target = config["target_deck"].strip()
-    if not target:
-        return False
-    if deck_name == target:
-        return True
-    return bool(config["include_subdecks"] and deck_name.startswith(target + "::"))
+def rule_for_deck(deck_name: str, rules: dict) -> dict | None:
+    name = deck_name
+    while name:
+        rule = rules.get(name)
+        if rule and rule["field_name"] and (name == deck_name or rule["include_subdecks"]):
+            return rule
+        name = name.rpartition("::")[0]
+    return None
 
 
-def note_is_in_target_deck(col: Collection, note_id: int, config: dict) -> bool:
-    if not note_id:
-        return False
-    try:
-        for cid in col.card_ids_of_note(note_id):
-            card = col.get_card(cid)
-            if deck_matches(col.decks.name(card.did), config):
-                return True
-    except Exception:
-        return False
-    return False
+def add_note_audio(files: dict[str, set[str]], note, field_name: str, reference_field: str) -> None:
+    references = field_audio_files(note, reference_field)
+    for name in field_audio_files(note, field_name):
+        files[name].update(references)
 
 
 def resolve_ffmpeg(ffmpeg_path: str) -> str | None:
@@ -153,73 +167,22 @@ def resolve_ffmpeg(ffmpeg_path: str) -> str | None:
 
 def current_settings(config: dict) -> dict:
     return {
+        "algorithm": 2,
         "target_lufs": config["target_lufs"],
         "true_peak": config["true_peak"],
         "target_lra": config["target_lra"],
     }
 
 
-def already_processed(filename: str, state: dict, config: dict) -> bool:
-    record = state.get(filename)
-    if not isinstance(record, dict):
-        return False
-    wanted = current_settings(config)
-    return all(record.get(k) == v for k, v in wanted.items())
+def reference_stamp(path: Path) -> list[int] | None:
+    try:
+        stat = path.stat()
+        return [stat.st_size, stat.st_mtime_ns]
+    except OSError:
+        return None
 
 
-def analyze_loudness(ffmpeg: str, input_path: Path, config: dict) -> dict:
-    audio_filter = (
-        f'loudnorm=I={config["target_lufs"]}:'
-        f'TP={config["true_peak"]}:'
-        f'LRA={config["target_lra"]}:'
-        f'print_format=json'
-    )
-    command = [ffmpeg, "-hide_banner", "-nostats", "-i", str(input_path), "-vn", "-af", audio_filter, "-f", "null", "-"]
-    result = subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "FFmpeg loudness analysis failed.")
-    matches = re.findall(r'\{\s*"input_i".*?\}', result.stderr, flags=re.DOTALL)
-    if not matches:
-        raise RuntimeError("无法从 FFmpeg 输出中读取 loudnorm 分析数据。")
-    return json.loads(matches[-1])
-
-
-def normalize_audio(ffmpeg: str, original_path: Path, output_path: Path, config: dict) -> None:
-    measured = analyze_loudness(ffmpeg, original_path, config)
-    audio_filter = (
-        f'loudnorm=I={config["target_lufs"]}:'
-        f'TP={config["true_peak"]}:'
-        f'LRA={config["target_lra"]}:'
-        f'measured_I={measured["input_i"]}:'
-        f'measured_TP={measured["input_tp"]}:'
-        f'measured_LRA={measured["input_lra"]}:'
-        f'measured_thresh={measured["input_thresh"]}:'
-        f'offset={measured["target_offset"]}:'
-        f'linear=true:print_format=summary'
-    )
-    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(original_path), "-vn", "-af", audio_filter, str(output_path)]
-    result = subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "FFmpeg normalization failed.")
-
-
-def process_files_worker(filenames: Iterable[str], media_dir: Path, config: dict) -> dict:
+def process_files_worker(filenames: dict[str, set[str]], media_dir: Path, config: dict) -> dict:
     ensure_user_dirs()
 
     if not processing_config_ready(config):
@@ -230,58 +193,97 @@ def process_files_worker(filenames: Iterable[str], media_dir: Path, config: dict
         raise RuntimeError("找不到 FFmpeg。请在插件设置中选择 ffmpeg.exe。")
 
     state = load_state()
-    done = skipped = missing = 0
+    done = skipped = missing = matched = protected = 0
     errors: list[str] = []
+    deviations: list[str] = []
+    reference_names = {os.path.normcase(ref) for refs in filenames.values() for ref in refs}
+    reference_levels: dict[str, float | None] = {}
 
-    for filename in sorted(set(filenames)):
+    for filename, references in sorted(filenames.items()):
         media_path = media_dir / filename
-        if not media_path.exists():
+        if os.path.normcase(filename) in reference_names:
+            protected += 1
+            continue
+        if not media_path.is_file():
             missing += 1
             continue
-        if already_processed(filename, state, config):
+        stamps = {name: reference_stamp(media_dir / name) for name in sorted(references)}
+        settings = dict(current_settings(config), references=stamps)
+        record = state.get(filename)
+        if isinstance(record, dict) and all(record.get(key) == value for key, value in settings.items()):
             skipped += 1
             continue
 
-        backup_path = BACKUP_DIR / Path(filename).name
         try:
-            if config["backup_originals"]:
-                if not backup_path.exists():
-                    shutil.copy2(media_path, backup_path)
-                source_path = backup_path
-            else:
-                source_path = media_path
+            levels = []
+            for name, stamp in stamps.items():
+                if stamp is None:
+                    continue
+                if name not in reference_levels:
+                    try:
+                        stats, _ = measure_audio(ffmpeg, media_dir / name, config, dual_mono=True)
+                        loudness = float(stats["input_i"])
+                        reference_levels[name] = loudness if math.isfinite(loudness) else None
+                    except (OSError, RuntimeError, ValueError):
+                        reference_levels[name] = None
+                if reference_levels[name] is not None:
+                    levels.append(reference_levels[name])
 
-            temp_path = media_path.with_name(media_path.stem + ".__sentenceaudio_loudnorm__" + media_path.suffix)
+            target = min(-5.0, max(-70.0, median(levels))) if levels else config["target_lufs"]
+            source_path = media_path
+            if config["backup_originals"]:
+                backup_path = BACKUP_DIR / filename
+                if not backup_path.exists():
+                    with tempfile.NamedTemporaryFile(dir=BACKUP_DIR, delete=False) as staging:
+                        staging_path = Path(staging.name)
+                    try:
+                        shutil.copy2(media_path, staging_path)
+                        os.replace(staging_path, backup_path)
+                    finally:
+                        staging_path.unlink(missing_ok=True)
+                source_path = backup_path
+
+            with tempfile.NamedTemporaryFile(dir=media_dir, prefix=".__sentenceaudio_", suffix=media_path.suffix, delete=False) as output:
+                temp_path = Path(output.name)
             try:
-                normalize_audio(ffmpeg, source_path, temp_path, config)
+                actual = normalize_audio(
+                    ffmpeg, source_path, temp_path, dict(config, target_lufs=target), dual_mono=bool(levels)
+                )
                 os.replace(temp_path, media_path)
             finally:
-                if temp_path.exists():
-                    try:
-                        temp_path.unlink()
-                    except OSError:
-                        pass
+                temp_path.unlink(missing_ok=True)
 
-            state[filename] = current_settings(config)
+            state[filename] = dict(settings, actual_lufs=actual, effective_target_lufs=target)
             save_state(state)
             done += 1
+            matched += bool(levels)
+            if abs(actual - target) > 1.0:
+                deviations.append(f"{filename}：实测 {actual:.1f} / 目标 {target:.1f} LUFS")
         except Exception as exc:
             errors.append(f"{filename}: {exc}")
 
-    return {"done": done, "skipped": skipped, "missing": missing, "errors": errors, "target_lufs": config["target_lufs"]}
+    return {
+        "done": done, "matched": matched, "skipped": skipped, "missing": missing,
+        "protected": protected, "errors": errors, "deviations": deviations,
+    }
 
 
 def _start_pending_worker() -> None:
-    global _worker_running, _pending_manual_notification
-    if _worker_running or not _pending_files or mw.col is None:
+    global _worker_running, _pending_context, _pending_manual_notification
+    if _worker_running or _pending_context is None:
         return
 
-    config = get_config()
-    filenames = set(_pending_files)
+    col, config = _pending_context
+    _pending_context = None
+    filenames = dict(_pending_files)
     _pending_files.clear()
     manual_notification = _pending_manual_notification
     _pending_manual_notification = False
-    media_dir = Path(mw.col.media.dir())
+    if col is not mw.col or config != get_config():
+        if manual_notification and col is mw.col:
+            showInfo("设置已更改，请重新发起批量处理。")
+        return
+    media_dir = Path(col.media.dir())
     _worker_running = True
 
     def task():
@@ -292,56 +294,92 @@ def _start_pending_worker() -> None:
         _worker_running = False
         try:
             result = future.result()
+            if mw.col is not col:
+                return
             if manual_notification:
                 message = (
-                    f'目标响度：{result["target_lufs"]:.1f} LUFS\n\n'
                     f'已处理：{result["done"]}\n'
-                    f'已符合当前参数，跳过：{result["skipped"]}\n'
+                    f'按单词参考处理：{result["matched"]}\n'
+                    f'按固定响度处理：{result["done"] - result["matched"]}\n'
+                    f'已有相同处理记录，跳过：{result["skipped"]}\n'
                     f'找不到文件：{result["missing"]}'
                 )
+                if result["protected"]:
+                    message += f'\n同时被用作单词参考，跳过：{result["protected"]}'
+                if result["deviations"]:
+                    message += (
+                        f'\n\n与目标相差超过 1 LU（{len(result["deviations"])} 个）：\n'
+                        + "\n".join(result["deviations"][:8])
+                    )
                 if result["errors"]:
                     message += "\n\n失败：\n" + "\n".join(result["errors"][:8])
                 showInfo(message)
             elif result["errors"]:
                 showWarning("SentenceAudio 响度处理出现错误：\n\n" + "\n".join(result["errors"][:5]))
         except Exception as exc:
-            showWarning(f"SentenceAudio 响度处理失败：\n\n{exc}")
-        if _pending_files:
-            QTimer.singleShot(0, _start_pending_worker)
+            if mw.col is col:
+                showWarning(f"SentenceAudio 响度处理失败：\n\n{exc}")
+        finally:
+            if _pending_context is not None:
+                QTimer.singleShot(0, _start_pending_worker)
 
     mw.taskman.run_in_background(task, done)
 
 
-def enqueue_files(filenames: Iterable[str], *, manual_notification: bool = False, delay_ms: int | None = None) -> None:
-    global _pending_manual_notification
-    names = {name for name in filenames if name}
-    if not names:
-        if manual_notification:
-            showInfo("目标牌组中没有找到 SentenceAudio。")
+def enqueue_files(
+    col: Collection, filenames: dict[str, set[str]], config: dict, *, manual_notification: bool = False
+) -> None:
+    global _pending_context, _pending_manual_notification
+    if col is not mw.col or config != get_config():
+        if manual_notification and col is mw.col:
+            showInfo("设置已更改，请重新发起批量处理。")
         return
-    _pending_files.update(names)
-    if manual_notification:
-        _pending_manual_notification = True
+    context = (col, config)
+    if _pending_context != context:
+        _pending_files.clear()
+        _pending_manual_notification = False
+        _pending_context = context
+    if _pending_manual_notification and not manual_notification:
+        for name, references in filenames.items():
+            _pending_files.setdefault(name, references)
+    else:
+        _pending_files.update(filenames)
+    _pending_manual_notification |= manual_notification
+    delay = 0 if manual_notification else max(0, config["delay_ms"])
+    QTimer.singleShot(delay, _start_pending_worker)
+
+
+def schedule_files_from_hook(col: Collection, filenames: dict[str, set[str]], config: dict) -> None:
+    active_col = mw.col
+    if filenames and active_col is not None and col == active_col:
+        mw.taskman.run_on_main(lambda: enqueue_files(active_col, filenames, config))
+
+
+def on_note_will_be_added(col: Collection, note, _deck_id) -> None:
     config = get_config()
-    delay = config["delay_ms"] if delay_ms is None else delay_ms
-    QTimer.singleShot(max(0, delay), _start_pending_worker)
-
-
-def schedule_files_from_hook(filenames: set[str]) -> None:
-    if filenames:
-        mw.taskman.run_on_main(lambda: enqueue_files(filenames))
-
-
-def on_note_will_be_added(col: Collection, note, deck_id) -> None:
-    config = get_config()
-    if not config["auto_process_new_audio"] or not processing_config_ready(config):
+    if col is not mw.col or not config["auto_process_new_audio"] or not processing_config_ready(config):
         return
-    try:
-        deck_name = col.decks.name(deck_id)
-    except Exception:
-        return
-    if deck_matches(deck_name, config):
-        schedule_files_from_hook(field_audio_files(note, config["field_name"]))
+
+    def collect():
+        return audio_from_note(note, config) if mw.col is col and note.id else {}
+
+    def done(future):
+        if mw.col is not col:
+            return
+        try:
+            files = future.result()
+        except Exception as exc:
+            showWarning(f"SentenceAudio 无法读取新笔记的牌组：\n\n{exc}")
+            return
+        if files:
+            enqueue_files(col, files, config)
+
+    def submit():
+        if mw.col is col and config == get_config():
+            mw.taskman.run_in_background(collect, done)
+
+    # Read the actual card decks after the add, including template overrides.
+    mw.taskman.run_on_main(lambda: QTimer.singleShot(0, submit))
 
 
 def on_note_will_flush(note) -> None:
@@ -350,46 +388,57 @@ def on_note_will_flush(note) -> None:
     config = get_config()
     if not config["auto_process_new_audio"] or not processing_config_ready(config):
         return
-    col = getattr(note, "col", None)
-    if col is None:
-        return
-    if note_is_in_target_deck(col, int(note.id), config):
-        schedule_files_from_hook(field_audio_files(note, config["field_name"]))
+    schedule_files_from_hook(note.col, audio_from_note(note, config), config)
+
+
+def audio_from_note(note, config: dict) -> dict[str, set[str]]:
+    col = note.col
+    files = defaultdict(set)
+    rules = config["deck_rules"]
+    for card in note.cards():
+        rule = rule_for_deck(col.decks.name(card.did), rules)
+        if rule is None and card.odid:
+            rule = rule_for_deck(col.decks.name(card.odid), rules)
+        if rule:
+            add_note_audio(files, note, rule["field_name"], rule["reference_field"])
+    return files
 
 
 def collect_existing_audio(col: Collection, config: dict) -> dict:
-    target = config["target_deck"].strip()
-    if not target:
-        return {"cards": 0, "notes": 0, "files": set()}
+    rules_by_id = {}
+    for deck in col.decks.all_names_and_ids():
+        rule = rule_for_deck(deck.name, config["deck_rules"])
+        if rule:
+            rules_by_id[deck.id] = rule
+    if not rules_by_id:
+        return {"cards": 0, "notes": 0, "files": {}}
 
-    card_ids = col.find_cards(f'deck:"{target}"')
-    note_ids: set[int] = set()
-    for cid in card_ids:
-        card = col.get_card(cid)
-        if deck_matches(col.decks.name(card.did), config):
-            note_ids.add(int(card.nid))
+    # Anki stores a filtered card's home deck in odid.
+    deck_ids = ids2str(list(rules_by_id))
+    cards = col.db.all(f"select nid, did, odid from cards where did in {deck_ids} or odid in {deck_ids}")
+    fields_by_note = defaultdict(set)
+    for nid, did, odid in cards:
+        rule = rules_by_id.get(did) or rules_by_id[odid]
+        fields_by_note[nid].add((rule["field_name"], rule["reference_field"]))
 
-    filenames: set[str] = set()
-    for nid in note_ids:
-        filenames.update(field_audio_files(col.get_note(nid), config["field_name"]))
+    files = defaultdict(set)
+    for nid, fields in fields_by_note.items():
+        note = col.get_note(nid)
+        for field_name, reference_field in fields:
+            add_note_audio(files, note, field_name, reference_field)
 
-    return {"cards": len(card_ids), "notes": len(note_ids), "files": filenames}
+    return {"cards": len(cards), "notes": len(fields_by_note), "files": files}
 
 
 def process_existing_now() -> None:
-    if mw.col is None:
+    col = mw.col
+    if col is None:
         showWarning("当前没有打开 Anki 集合。")
         return
 
     config = get_config()
-    if not config["target_deck"].strip():
-        showWarning("请先在插件设置中选择目标牌组。")
-        return
-    if not config["field_name"].strip():
-        showWarning("请先在插件设置中选择音频字段。")
-        return
-    if config["target_lufs"] is None:
-        showWarning("请先在插件设置中填写目标 LUFS。")
+    if not processing_config_ready(config):
+        showWarning("请先在插件设置中选择牌组和音频字段，并填写固定响度。")
         return
     if not resolve_ffmpeg(config["ffmpeg_path"]):
         showWarning("找不到 FFmpeg。请在插件设置中选择 ffmpeg.exe。")
@@ -399,12 +448,12 @@ def process_existing_now() -> None:
         files = result["files"]
         if not files:
             showInfo(
-                f'牌组：{config["target_deck"]}\nCards：{result["cards"]}\nNotes：{result["notes"]}\n\n'
-                f'没有找到字段 {config["field_name"]} 中的音频。'
+                f'已扫描 {result["cards"]} 张卡、{result["notes"]} 条笔记。\n'
+                "没有在所选音频字段中找到文件。"
             )
             return
-        tooltip(f'扫描完成：{len(files)} 个音频，将按 {config["target_lufs"]:.1f} LUFS 后台处理。', period=4000)
-        enqueue_files(files, manual_notification=True, delay_ms=0)
+        tooltip(f"找到 {len(files)} 个句子音频，正在后台处理。", period=4000)
+        enqueue_files(col, files, config, manual_notification=True)
 
     QueryOp(parent=mw, op=lambda col: collect_existing_audio(col, config), success=success).with_progress("正在扫描目标牌组…").run_in_background()
 
@@ -441,40 +490,46 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or mw)
         self.setWindowTitle("SentenceAudio Loudness Normalizer")
-        self.setMinimumWidth(570)
+        self.setMinimumWidth(720)
+        self.resize(860, 610)
         self._config = get_config()
+        self._deck_names = all_deck_names()
+        self._field_names = all_field_names()
         self._build_ui()
         self._load_values()
         self._update_ffmpeg_status()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        intro = QLabel("修改 LUFS 后，可直接点击“保存并重新处理现有音频”；插件会从原始备份重新生成，不会反复转码。")
+        intro = QLabel("每行设置一个牌组。选填单词参考字段，让句子对齐同一条笔记的单词音频。参考缺失时使用固定响度。")
         intro.setWordWrap(True)
         outer.addWidget(intro)
+
+        self.rules_table = QTableWidget(0, 5)
+        self.rules_table.setHorizontalHeaderLabels(["目标牌组", "句子音频字段", "单词参考字段（选填）", "包含子牌组", ""])
+        self.rules_table.verticalHeader().hide()
+        self.rules_table.verticalHeader().setDefaultSectionSize(34)
+        self.rules_table.setMinimumHeight(170)
+        header = self.rules_table.horizontalHeader()
+        for column in range(3):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+        for column in (3, 4):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        outer.addWidget(self.rules_table, 1)
+
+        add_deck = QPushButton("添加牌组")
+        qconnect(add_deck.clicked, lambda: self._add_deck_row())
+        outer.addWidget(add_deck, alignment=Qt.AlignmentFlag.AlignLeft)
 
         form = QFormLayout()
         outer.addLayout(form)
 
-        self.deck_combo = QComboBox()
-        self.deck_combo.setEditable(True)
-        self.deck_combo.addItems(all_deck_names())
-        form.addRow("目标牌组：", self.deck_combo)
-
-        self.include_subdecks = QCheckBox("包含子牌组")
-        form.addRow("", self.include_subdecks)
-
-        self.field_combo = QComboBox()
-        self.field_combo.setEditable(True)
-        self.field_combo.addItems(all_field_names())
-        form.addRow("音频字段：", self.field_combo)
-
         self.lufs_edit = QLineEdit()
-        self.lufs_edit.setPlaceholderText("请输入目标 LUFS")
-        form.addRow("目标响度（LUFS）：", self.lufs_edit)
+        self.lufs_edit.setPlaceholderText("请输入固定响度")
+        form.addRow("固定响度（LUFS）：", self.lufs_edit)
 
         self.true_peak_spin = QDoubleSpinBox()
-        self.true_peak_spin.setRange(-20.0, 0.0)
+        self.true_peak_spin.setRange(-9.0, 0.0)
         self.true_peak_spin.setDecimals(1)
         self.true_peak_spin.setSingleStep(0.5)
         self.true_peak_spin.setSuffix(" dBTP")
@@ -508,8 +563,7 @@ class SettingsDialog(QDialog):
         form.addRow("检测结果：", self.ffmpeg_status)
 
         note = QLabel(
-            "原始备份：插件目录 / user_files / original_sentence_audio\n"
-            "处理后的音频：仍在 Anki 的 collection.media 中，文件名不变。"
+            "开启备份后，重新处理会使用原始音频。处理结果写回 Anki 媒体目录中的原文件名。"
         )
         note.setWordWrap(True)
         outer.addWidget(note)
@@ -530,10 +584,40 @@ class SettingsDialog(QDialog):
         buttons.addWidget(self.save_reprocess_button)
         buttons.addWidget(self.cancel_button)
 
+    def _add_deck_row(self, deck: str = "", rule: dict | None = None) -> None:
+        rule = rule or {}
+        row = self.rules_table.rowCount()
+        self.rules_table.insertRow(row)
+        combo_values = (
+            (self._deck_names, deck, "选择牌组"),
+            (self._field_names, rule.get("field_name", ""), "选择句子字段"),
+            (self._field_names, rule.get("reference_field", ""), "无（固定响度）"),
+        )
+        for column, (choices, value, placeholder) in enumerate(combo_values):
+            combo = QComboBox()
+            combo.setEditable(True)
+            combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            combo.addItem("")
+            combo.addItems(choices)
+            combo.setCurrentText(value)
+            combo.lineEdit().setPlaceholderText(placeholder)
+            combo.setAccessibleName(self.rules_table.horizontalHeaderItem(column).text())
+            self.rules_table.setCellWidget(row, column, combo)
+
+        subdecks = QTableWidgetItem()
+        subdecks.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+        subdecks.setCheckState(Qt.CheckState.Checked if rule.get("include_subdecks") else Qt.CheckState.Unchecked)
+        self.rules_table.setItem(row, 3, subdecks)
+
+        remove = QPushButton("移除")
+        qconnect(remove.clicked, lambda: self.rules_table.removeRow(self.rules_table.row(subdecks)))
+        self.rules_table.setCellWidget(row, 4, remove)
+
     def _load_values(self) -> None:
-        self.deck_combo.setCurrentText(self._config["target_deck"])
-        self.include_subdecks.setChecked(self._config["include_subdecks"])
-        self.field_combo.setCurrentText(self._config["field_name"])
+        for deck, rule in self._config["deck_rules"].items():
+            self._add_deck_row(deck, rule)
+        if not self.rules_table.rowCount():
+            self._add_deck_row()
         if self._config["target_lufs"] is None:
             self.lufs_edit.setText("")
         else:
@@ -566,20 +650,36 @@ class SettingsDialog(QDialog):
         self.ffmpeg_status.setText(f"已找到：{resolved}" if resolved else "未找到 FFmpeg。可点击“浏览…”手动选择 ffmpeg.exe。")
 
     def _save_config(self) -> bool:
-        target_deck = self.deck_combo.currentText().strip()
-        field_name = self.field_combo.currentText().strip()
         raw_lufs = self.lufs_edit.text().strip()
-
-        if not target_deck:
-            showWarning("请选择或输入目标牌组。", parent=self)
-            return False
-
-        if not field_name:
-            showWarning("请选择或输入音频字段。", parent=self)
+        deck_names = {deck.casefold(): deck for deck in self._deck_names}
+        rules = {}
+        for row in range(self.rules_table.rowCount()):
+            deck_text, field_name, reference_field = (
+                self.rules_table.cellWidget(row, column).currentText().strip() for column in range(3)
+            )
+            if not (deck_text or field_name or reference_field):
+                continue
+            deck = deck_names.get(deck_text.casefold())
+            if not deck or not field_name:
+                showWarning(f"第 {row + 1} 行请选择有效牌组并填写句子音频字段。", parent=self)
+                return False
+            if deck in rules:
+                showWarning(f"牌组已重复添加：{deck}", parent=self)
+                return False
+            if field_name == reference_field:
+                showWarning(f"{deck} 的句子音频字段和单词参考字段需要分别设置。", parent=self)
+                return False
+            rules[deck] = {
+                "field_name": field_name,
+                "reference_field": reference_field,
+                "include_subdecks": self.rules_table.item(row, 3).checkState() == Qt.CheckState.Checked,
+            }
+        if not rules:
+            showWarning("请至少设置一个牌组和它的句子音频字段。", parent=self)
             return False
 
         if not raw_lufs:
-            showWarning("请输入目标 LUFS。", parent=self)
+            showWarning("请输入固定响度。", parent=self)
             return False
 
         try:
@@ -594,9 +694,7 @@ class SettingsDialog(QDialog):
 
         config = dict(self._config)
         config.update({
-            "target_deck": target_deck,
-            "include_subdecks": self.include_subdecks.isChecked(),
-            "field_name": field_name,
+            "deck_rules": rules,
             "target_lufs": target_lufs,
             "true_peak": float(self.true_peak_spin.value()),
             "target_lra": float(self.lra_spin.value()),
@@ -617,7 +715,7 @@ class SettingsDialog(QDialog):
 
     def _save_only(self) -> None:
         if self._save_config():
-            tooltip(f'已保存。目标响度：{self._config["target_lufs"]:.1f} LUFS', period=2500)
+            tooltip(f'已保存 {len(self._config["deck_rules"])} 个牌组的设置。', period=2500)
             self.accept()
 
     def _save_and_reprocess(self) -> None:
@@ -639,8 +737,15 @@ def show_status() -> None:
     ffmpeg = resolve_ffmpeg(config["ffmpeg_path"])
     media_dir = mw.col.media.dir() if mw.col is not None else "（未打开集合）"
 
-    deck_text = config["target_deck"] or "未设置"
-    field_text = config["field_name"] or "未设置"
+    deck_rows = []
+    for deck, rule in config["deck_rules"].items():
+        name = deck or "未选择牌组"
+        if rule["include_subdecks"]:
+            name += "（含子牌组）"
+        fields = rule["field_name"] or "未选择句子字段"
+        if rule["reference_field"]:
+            fields += f' ← {rule["reference_field"]}'
+        deck_rows.append(f"{name}：{fields}")
     lufs_text = (
         f'{config["target_lufs"]:.1f} LUFS'
         if config["target_lufs"] is not None
@@ -649,10 +754,8 @@ def show_status() -> None:
 
     showInfo(
         "SentenceAudio Loudness Normalizer\n\n"
-        f'目标牌组：{deck_text}\n'
-        f'包含子牌组：{"是" if config["include_subdecks"] else "否"}\n'
-        f'字段：{field_text}\n'
-        f'目标响度：{lufs_text}\n'
+        + ("\n".join(deck_rows) or "未设置目标牌组")
+        + f'\n\n固定响度：{lufs_text}\n'
         f'True Peak：{config["true_peak"]:.1f} dBTP\n'
         f'自动处理新音频：{"开启" if config["auto_process_new_audio"] else "关闭"}\n'
         f'FFmpeg：{ffmpeg or "未找到"}\n\n'
@@ -674,7 +777,7 @@ def setup_menu() -> None:
     qconnect(settings_action.triggered, open_settings_dialog)
     menu.addAction(settings_action)
 
-    process_action = QAction("重新处理目标牌组现有音频", mw)
+    process_action = QAction("重新处理所选牌组现有音频", mw)
     qconnect(process_action.triggered, process_existing_now)
     menu.addAction(process_action)
 

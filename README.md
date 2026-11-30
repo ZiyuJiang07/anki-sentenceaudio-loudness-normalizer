@@ -1,16 +1,16 @@
 # SentenceAudio Loudness Normalizer
 
-An Anki add-on that normalizes audio referenced by a user-selected note field inside a user-selected deck.
+An Anki add-on that normalizes sentence audio in selected decks, using a fixed loudness target or matching word audio on the same note.
 
 It was made for workflows where sentence audio is mined from video with tools such as asbplayer, while other audio on the same card may come from a different source and therefore have a noticeably different loudness.
 
 ## Features
 
-- Choose a target deck from a graphical settings window.
-- Choose the audio field to process.
-- Normalize audio with FFmpeg `loudnorm`.
-- Configurable target LUFS, True Peak, and LRA.
-- Optionally include subdecks.
+- Configure multiple decks in one settings window.
+- Choose the sentence audio field and an optional word audio reference field for each deck.
+- Include subdecks per deck. A separately configured subdeck uses its own settings.
+- Normalize audio with FFmpeg and check the loudness after encoding.
+- Configure the fixed LUFS target, True Peak, and LRA.
 - Automatically process newly added or updated audio.
 - Re-process existing audio after changing loudness settings.
 - Back up the original audio before the first normalization.
@@ -20,16 +20,15 @@ It was made for workflows where sentence audio is mined from video with tools su
 ## Initial settings
 
 ```text
-Deck:          Not configured
-Field:         Not configured
-Target LUFS:   Not configured
+Decks:         Not configured
+Fixed LUFS:    Not configured
 True Peak:     -1.5 dBTP
 LRA:           7.0 LU
 Auto process:  enabled
 Backups:       enabled
 ```
 
-The add-on does not process audio until the deck, audio field, and target LUFS have been configured by the user.
+Set at least one deck, its sentence audio field, and a fixed LUFS target to start processing.
 
 ## Requirements
 
@@ -38,23 +37,19 @@ The add-on does not process audio until the deck, audio field, and target LUFS h
 
 ## Installation
 
-Download the latest `.ankiaddon` file from **GitHub Releases**, then open it with Anki and restart Anki.
+Download the `.ankiaddon` file, install it through **Tools → Add-ons → Install from file**, and restart Anki. An upgrade carries over the previous deck settings and original-audio backups. [Latest GitHub Release](https://github.com/zcd-3/anki-sentenceaudio-loudness-normalizer/releases/latest)
 
 ## Usage
 
 After installation:
 
-**Tools → SentenceAudio Loudness → Settings…**
+**Tools → SentenceAudio 响度 → 设置…**
 
-Choose a deck, an audio field, and a target LUFS before processing audio. You can also configure True Peak, LRA, automatic processing, backup behavior, and the FFmpeg path.
+Add a row for each deck and select its sentence audio field. To match word audio on the same note, also select the word reference field. The fixed LUFS setting applies when the reference is blank or cannot be measured. For a first test, try a fixed target of −18 LUFS and the default True Peak ceiling of −1.5 dBTP.
 
-To apply a changed target loudness to cards that already exist, use:
+Use **保存并重新处理现有音频** in settings to apply changes to existing audio. The batch report lists files whose measured loudness differs from the target by more than 1 LU.
 
-**Save and re-process existing audio**
-
-or:
-
-**Tools → SentenceAudio Loudness → Re-process existing audio in target deck**
+You can also configure LRA, automatic processing, backup behavior, and the FFmpeg path.
 
 ## Where files are stored
 
@@ -82,17 +77,16 @@ user_files/normalized_state.json
 
 For each matching note:
 
-1. Read filenames from the configured audio field.
-2. Check that the note belongs to the configured deck.
-3. Back up the original media file the first time it is processed.
-4. Run a two-pass FFmpeg `loudnorm` analysis/normalization.
+1. Match the card's deck to its settings and read filenames from the sentence audio field.
+2. Measure the word audio when available and use it to set the target loudness.
+3. Back up the original media file the first time it is processed when backups are enabled.
+4. Normalize with FFmpeg and measure the encoded result. Apply additional peak-limited gain when it brings the result closer to the target.
 5. Replace the media file in `collection.media` with the normalized version, using the same filename.
-6. Record the parameters used for that file.
-7. If settings later change, regenerate from the original backup.
+6. Record the settings and measured loudness. When backups are enabled, later processing uses the original backup.
 
 ## Development
 
-The add-on entry point and most application logic currently live in `__init__.py`.
+The add-on entry point and settings live in `__init__.py`. FFmpeg analysis and normalization live in `audio.py`.
 
 The repository intentionally excludes generated `.ankiaddon` packages and local audio/state data. Release builds should be attached to GitHub Releases.
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0
+
+- Configure multiple decks with separate sentence audio fields and subdeck settings.
+- Match sentence loudness to word audio on the same note, with a fixed LUFS fallback.
+- Measure the encoded output and apply peak-limited gain when needed.
+- Report files whose measured loudness differs from the target by more than 1 LU.
+- Carry over the previous single-deck configuration on upgrade.
+
 ## v0.1.0
 
 Initial public release.
