@@ -3,8 +3,10 @@
   "target_lufs": null,
   "true_peak": -1.5,
   "target_lra": 7.0,
+  "dual_mono": true,
   "auto_process_new_audio": true,
   "backup_originals": true,
   "ffmpeg_path": "ffmpeg",
+  "processing_workers": 0,
   "delay_ms": 1000
 }

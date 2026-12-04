@@ -5,38 +5,79 @@ import math
 import os
 import re
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
+from statistics import median
+from threading import Event
 
 
-def run_filter(ffmpeg: str, source: Path, audio_filter: str, output: Path | None = None) -> str:
-    command = [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-i", str(source), "-map", "0:a:0", "-af", audio_filter]
-    command += ["-f", "null", "-"] if output is None else ["-y", "-ar", "48000", str(output)]
-    result = subprocess.run(
-        command,
+class AudioCancelled(Exception):
+    """A request stopped processing before the result was committed."""
+
+
+def check_cancelled(cancel: Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise AudioCancelled
+
+
+def run_filter(
+    ffmpeg: str, source: Path, audio_filter: str, output: Path | None = None, *, cancel: Event | None = None
+) -> str:
+    check_cancelled(cancel)
+    command = [
+        ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-filter_threads", "1",
+        "-threads", "1", "-i", str(source), "-map", "0:a:0", "-af", audio_filter,
+    ]
+    command += ["-f", "null", "-"] if output is None else ["-y", "-threads", "1", "-ar", "48000", str(output)]
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW
+        if cancel is not None:
+            flags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    options = dict(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=flags,
     )
-    if result.returncode != 0:
-        raise RuntimeError("\n".join(result.stderr.strip().splitlines()[-6:]) or "FFmpeg 音频处理失败。")
-    return result.stderr
+    if cancel is None:
+        result = subprocess.run(command, **options)
+        returncode, stderr = result.returncode, result.stderr
+    else:
+        with subprocess.Popen(command, **options) as process:
+            try:
+                while True:
+                    check_cancelled(cancel)
+                    try:
+                        _, stderr = process.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except AudioCancelled:
+                process.kill()
+                process.communicate()
+                raise
+            returncode = process.returncode
+    check_cancelled(cancel)
+    if returncode != 0:
+        raise RuntimeError("\n".join(stderr.strip().splitlines()[-6:]) or "FFmpeg 音频处理失败。")
+    return stderr
 
 
-def loudnorm_filter(config: dict, dual_mono: bool) -> str:
+def loudnorm_filter(config: dict) -> str:
     return (
         f'loudnorm=I={config["target_lufs"]}:TP={config["true_peak"]}:'
-        f'LRA={config["target_lra"]}:dual_mono={str(dual_mono).lower()}'
+        f'LRA={config["target_lra"]}:dual_mono={str(config["dual_mono"]).lower()}'
     )
 
 
-def measure_audio(ffmpeg: str, source: Path, config: dict, dual_mono: bool = False) -> tuple[dict, bool]:
-    audio_filter = loudnorm_filter(config, dual_mono) + ":print_format=json"
+def measure_audio(ffmpeg: str, source: Path, config: dict, *, cancel: Event | None = None) -> tuple[dict, bool]:
+    audio_filter = loudnorm_filter(config) + ":print_format=json"
 
     def read_stats(prefix: str = "") -> dict:
-        stderr = run_filter(ffmpeg, source, prefix + audio_filter)
+        stderr = run_filter(ffmpeg, source, prefix + audio_filter, cancel=cancel)
         match = re.search(r'\{\s*"input_i".*?\}', stderr, flags=re.DOTALL)
         if not match:
             raise RuntimeError("无法从 FFmpeg 读取响度分析结果。")
@@ -52,14 +93,26 @@ def measure_audio(ffmpeg: str, source: Path, config: dict, dual_mono: bool = Fal
     return repeated, True
 
 
-def normalize_audio(
-    ffmpeg: str, source: Path, output: Path, config: dict, dual_mono: bool = False
-) -> float:
+def probe_loudness(ffmpeg: str, source: Path, config: dict, *, cancel: Event | None = None) -> float | None:
+    try:
+        stats, _ = measure_audio(ffmpeg, source, config, cancel=cancel)
+        level = float(stats["input_i"])
+        return level if math.isfinite(level) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def reference_loudness(measured: Iterable[float | None]) -> float | None:
+    levels = [level for level in measured if level is not None]
+    return min(-5.0, max(-70.0, median(levels))) if levels else None
+
+
+def normalize_audio(ffmpeg: str, source: Path, output: Path, config: dict, *, cancel: Event | None = None) -> float:
     target = config["target_lufs"]
     peak_ceiling = config["true_peak"]
     # The final codec can raise peaks, so leave room during filtering.
     filter_config = dict(config, true_peak=max(-9.0, peak_ceiling - 0.5))
-    measured, repeated = measure_audio(ffmpeg, source, filter_config, dual_mono)
+    measured, repeated = measure_audio(ffmpeg, source, filter_config, cancel=cancel)
     input_lufs = float(measured["input_i"])
     if not math.isfinite(input_lufs):
         raise RuntimeError("源音频太安静或没有可测的响度。")
@@ -67,7 +120,7 @@ def normalize_audio(
     gain = target - input_lufs
 
     def levels(path: Path) -> tuple[float, float]:
-        stats, _ = measure_audio(ffmpeg, path, filter_config, dual_mono)
+        stats, _ = measure_audio(ffmpeg, path, filter_config, cancel=cancel)
         return float(stats["input_i"]), float(stats["input_tp"])
 
     def limit(path: Path, gain_db: float, headroom: float = 0.5) -> tuple[float, float]:
@@ -76,19 +129,19 @@ def normalize_audio(
             f"aresample=192000,volume={gain_db:.3f}dB,"
             f"alimiter=limit={ceiling:.8f}:attack=2:release=20:level=0:latency=1"
         )
-        run_filter(ffmpeg, source, audio_filter, path)
+        run_filter(ffmpeg, source, audio_filter, path, cancel=cancel)
         return levels(path)
 
     if repeated:
         actual, actual_peak = limit(output, gain)
     else:
         audio_filter = (
-            loudnorm_filter(filter_config, dual_mono)
+            loudnorm_filter(filter_config)
             + f':measured_I={measured["input_i"]}:measured_TP={measured["input_tp"]}'
             + f':measured_LRA={measured["input_lra"]}:measured_thresh={measured["input_thresh"]}'
             + f':offset={measured["target_offset"]}:linear=true'
         )
-        run_filter(ffmpeg, source, audio_filter, output)
+        run_filter(ffmpeg, source, audio_filter, output, cancel=cancel)
         actual, actual_peak = levels(output)
 
     if actual < target - 1.0 or actual_peak > peak_ceiling:
