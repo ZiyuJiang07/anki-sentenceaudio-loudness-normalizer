@@ -510,16 +510,20 @@ class HintLabel(QLabel):
         width = self.width()
         if width <= 0:
             return
-        needed = self.heightForWidth(width) if self.text() else 0
-        if needed >= 0 and self.minimumHeight() != needed:
-            self.setMinimumHeight(needed)
+        previous_height = self.minimumHeight()
+        # QLabel.heightForWidth() clamps its result to the current minimum height.
+        self.setMinimumHeight(0)
+        needed = max(0, self.heightForWidth(width)) if self.text() else 0
+        self.setMinimumHeight(needed)
+        if needed != previous_height:
             self.updateGeometry()
             # Qt's QFormLayout caches row heights during resize; schedule a pass after resizeEvent.
             self._relayout_timer.start()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._sync_minimum_height()
+        if event.size().width() != event.oldSize().width():
+            self._sync_minimum_height()
 
     def setText(self, text: str) -> None:
         super().setText(text)
