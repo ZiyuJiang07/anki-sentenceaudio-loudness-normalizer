@@ -1,6 +1,6 @@
 {
   "package": "sentenceaudio_loudness_normalizer",
-  "name": "SentenceAudio Loudness Normalizer",
-  "mod": 1796381967,
-  "human_version": "0.3.0"
+  "name": "Audio Loudness Normalizer",
+  "mod": 1798526000,
+  "human_version": "0.3.1-personal"
 }

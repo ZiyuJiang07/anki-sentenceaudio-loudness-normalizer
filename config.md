@@ -1,51 +1,7 @@
-# SentenceAudio Loudness Normalizer
+# Audio Loudness Normalizer Config
 
-通常无需手动编辑 JSON。
-
-在 Anki 中打开：
-
-**工具 → SentenceAudio 响度 → 设置…**
-
-或：
-
-**工具 → 插件 → SentenceAudio Loudness Normalizer → 配置**
-
-即可使用图形化设置窗口。
-
-## 常规设置
-
-给每个牌组勾选一个或多个目标音频字段。勾选 **包含子牌组** 后，子牌组可以继承这行设置。对子牌组单独配置时，优先使用它自己的设置。
-
-可为每个牌组选填 **参考音频字段**，使用同一条笔记中参考音频的响度。未选参考字段，或参考文件为空、缺失、无法测量时，使用 **目标响度（LUFS）**。可测的参考音频有多条时，使用其中位数。升级后，旧配置中的目标字段和已有的参考字段会自动带入。
-
-## 音频试听
-
-选择一个抽样牌组、一个字段和抽样数量，再点击 **随机抽样**。选中一条样本后，下方会显示原始 LUFS。可以交替播放原始音频和处理后音频。试听页可直接调整目标响度、True Peak、LRA 和 Dual Mono。再次播放处理后音频会使用当前参数，并显示实测 LUFS 与参考或固定目标。
-
-试听时优先使用已有的原始备份，备份缺失时使用 Anki 媒体目录中的当前文件。两段试听音频保存在临时目录。
-
-## 高级设置
-
-这里可以调整 True Peak、LRA、Dual Mono 和 FFmpeg 路径。响度参数和试听页同步。Dual Mono 默认开启，对单声道音频启用双耳播放的响度补偿。点击各参数旁的信息图标可以查看说明。
-
-在 **并行处理数** 下拉框中选择 **自动** 或 1–10。自动模式根据 CPU 同时处理 1–4 个文件。
-
-FFmpeg 路径留空可自动查找。macOS 会补查 Homebrew（Apple Silicon 和 Intel）以及 MacPorts 的常用目录。
-
-## 备份设置
-
-查看当前 Profile 的备份数量、占用空间与状态，设置是否保留原始音频。还原范围可以选指定牌组和字段、所有已配置的目标字段，或当前 Profile 的所有备份。
-
-点击 **还原原始音频…** 后，确认数量再写回。已还原的文件会保留还原锁，自动标准化会跳过它们。手动批处理仍可从原始备份重新标准化。
-
-只有一个 Profile 时会自动使用旧版备份目录。使用多个 Profile 时，请在备份所属的 Profile 中选择 **关联旧版备份**。关联后的 Profile 继续在旧目录保存新备份。此前保存在 Profile 目录的测试版备份也可还原。两处有同名备份时，以旧目录中的原始文件为准。
-
-## 批量处理
-
-- **应用设置**保存当前设置并继续编辑。
-- **保存设置**保存当前设置并关闭窗口。
-- **保存设置并处理现有音频**保存并关闭窗口，然后扫描已有音频。确认扫描结果中的文件数量后开始处理。
-
-**工具 → SentenceAudio 响度 → 批量处理现有音频…** 也可打开批量处理。完成后会报告实测响度与目标相差超过 1 LU 的文件。
-
-扫描后进入后台处理窗口，可查看总进度、已处理、跳过和失败数量。可用标题栏的系统按钮最小化窗口，复习仍可继续。从 **工具 → SentenceAudio 响度 → 查看处理进度** 可重新打开窗口。点击 **取消处理** 会停止剩余任务，已完成的音频和处理记录会保留。
+- `deck_rules`: Map of deck names to `{ "field_names": [...], "include_subdecks": false }`.
+- `target_lufs`: Fixed target loudness in LUFS (between `-70.0` and `-5.0`, e.g. `-17.0`).
+- `auto_process_new_audio`: Automatically normalize newly added or updated audio in configured decks.
+- `backup_originals`: Back up each audio file to `user_files/profiles/<profile>/original_sentence_audio/` before its first normalization.
+- `true_peak`, `target_lra`, `dual_mono`, `processing_workers`, `ffmpeg_path`, `delay_ms`: Managed automatically with optimal defaults (`-1.5 dBTP`, `7.0 LU`, `true`, `0` auto workers, `"ffmpeg"` auto-detect, `1000 ms`).

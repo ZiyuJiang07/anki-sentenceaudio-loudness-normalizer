@@ -114,7 +114,7 @@ class BackupStore:
         except FileNotFoundError:
             return {}
         if not isinstance(state, dict):
-            raise ValueError(f"无法读取处理记录 · {path.name}")
+            raise ValueError(f"Could not read processing state: {path.name}")
         return state
 
     def load_state(self) -> dict:
@@ -150,7 +150,7 @@ class BackupStore:
             try:
                 source = self.original(name)
                 if source is None:
-                    raise FileNotFoundError("找不到原始音频备份")
+                    raise FileNotFoundError("Original audio backup not found")
                 with staged_copy(source, self.media_dir) as temporary:
                     lock = self.lock_dir / name
                     # Persist the lock before the restored media becomes visible to automatic processing.

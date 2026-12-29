@@ -8,13 +8,12 @@ import unicodedata
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from stat import S_ISREG
 from threading import Event, Lock
 from time import monotonic
 
-from .audio import AudioCancelled, check_cancelled, normalize_audio, probe_loudness, reference_loudness
+from .audio import AudioCancelled, check_cancelled, normalize_audio
 from .backups import MEDIA_WRITE_LOCK, BackupStore
 
 
@@ -53,7 +52,6 @@ class BatchControl:
 class FileResult:
     status: str
     record: dict | None = None
-    matched: bool = False
     deviation: str = ""
 
 
@@ -71,7 +69,7 @@ def processing_config_ready(config: dict) -> bool:
     )
 
 
-def resolve_ffmpeg(ffmpeg_path: str) -> str | None:
+def resolve_ffmpeg(ffmpeg_path: str = "ffmpeg") -> str | None:
     command = os.path.expandvars(os.path.expanduser(ffmpeg_path.strip())) or "ffmpeg"
     found = shutil.which(command)
     if found or command != "ffmpeg" or sys.platform != "darwin":
@@ -93,12 +91,13 @@ def current_settings(config: dict) -> dict:
     }
 
 
-def reference_stamp(path: Path) -> list[int] | None:
-    try:
-        stat = path.stat()
-        return [stat.st_size, stat.st_mtime_ns]
-    except OSError:
-        return None
+def is_record_up_to_date(record, settings: dict) -> bool:
+    return (
+        isinstance(record, dict)
+        and record.get("references", {}) == {}
+        # Earlier fixed-target versions measured mono without dual-mono compensation.
+        and all(record.get(key, False if key == "dual_mono" else None) == value for key, value in settings.items())
+    )
 
 
 def _possible_alias(name: str) -> str:
@@ -114,36 +113,37 @@ def _same_media_name(media_dir: Path, one: str, other: str) -> bool:
         return False
 
 
-def _unique_files(media_dir: Path, filenames: dict[str, set[str]], manual_files: set[str]):
+def _unique_files(media_dir: Path, filenames: set[str], manual_files: set[str]) -> tuple[list[str], set[str]]:
     alternatives = defaultdict(list)
-    unique = {}
-    manual_names = set()
-    for name, refs in filenames.items():
+    unique: list[str] = []
+    manual_names: set[str] = set()
+    for name in sorted(filenames):
         candidates = alternatives[_possible_alias(name)]
         filename = next((other for other in candidates if _same_media_name(media_dir, name, other)), None)
         if filename is None:
             filename = name
             candidates.append(name)
-            unique[name] = set()
-        unique[filename].update(refs)
+            unique.append(name)
         if name in manual_files:
             manual_names.add(filename)
     return unique, manual_names
 
 
 def _empty_result(total: int) -> dict:
-    return dict(total=total, completed=0, done=0, skipped=0, missing=0, matched=0, protected=0, locked=0,
-                errors=[], deviations=[], cancelled=False, state_error=None)
+    return dict(
+        total=total, completed=0, done=0, skipped=0, missing=0, locked=0,
+        errors=[], deviations=[], cancelled=False, state_error=None,
+    )
 
 
 def process_files_worker(
-    filenames: dict[str, set[str]], store: BackupStore, config: dict, manual_files: set[str], *, control: BatchControl | None = None
+    filenames: set[str], store: BackupStore, config: dict, manual_files: set[str], *, control: BatchControl | None = None
 ) -> dict:
     if not processing_config_ready(config):
-        raise RuntimeError("请设置目标牌组、音频字段和目标 LUFS。")
+        raise RuntimeError("Please configure at least one deck, audio field, and target LUFS.")
     ffmpeg = resolve_ffmpeg(config["ffmpeg_path"])
     if not ffmpeg:
-        raise RuntimeError("找不到 FFmpeg。请在高级设置中选择 FFmpeg 可执行文件。")
+        raise RuntimeError("FFmpeg not found. Install FFmpeg (e.g. `brew install ffmpeg` on macOS) and try again.")
 
     if control is None:
         control = BatchControl(len(filenames))
@@ -156,32 +156,19 @@ def process_files_worker(
     return dict(_empty_result(len(filenames)), cancelled=True)
 
 
-def _run_batch(filenames, store, config, manual_files, control, ffmpeg) -> dict:
+def _run_batch(filenames: set[str], store: BackupStore, config: dict, manual_files: set[str], control: BatchControl, ffmpeg: str) -> dict:
     media_dir = store.media_dir
-    filenames, manual_files = _unique_files(media_dir, filenames, manual_files)
-    total = len(filenames)
+    unique_names, manual_files = _unique_files(media_dir, filenames, manual_files)
+    total = len(unique_names)
     result = _empty_result(total)
     control.update(ProcessingProgress(total))
     state = store.load_state()
     settings = current_settings(config)
+    target = config["target_lufs"]
     cancel = control.cancel
-    reference_names = defaultdict(set)
-    for refs in filenames.values():
-        for ref in refs:
-            reference_names[_possible_alias(ref)].add(ref)
 
-    @cache
-    def stamp(name: str):
-        return reference_stamp(media_dir / name)
-
-    @cache
-    def measure_reference(name: str):
-        return probe_loudness(ffmpeg, media_dir / name, config, cancel=cancel)
-
-    def process_one(filename: str, references: set[str], record) -> FileResult:
+    def process_one(filename: str, record) -> FileResult:
         check_cancelled(cancel)
-        if any(_same_media_name(media_dir, filename, ref) for ref in reference_names.get(_possible_alias(filename), ())):
-            return FileResult("protected")
         locked = store.is_locked(filename)
         if locked and filename not in manual_files:
             return FileResult("locked")
@@ -192,18 +179,9 @@ def _run_batch(filenames, store, config, manual_files, control, ffmpeg) -> dict:
             return FileResult("missing")
         if not S_ISREG(original_stat.st_mode):
             return FileResult("missing")
-        stamps = {name: stamp(name) for name in sorted(references)}
-        if (
-            not locked and isinstance(record, dict)
-            and record.get("references", {}) == stamps
-            and (not stamps or "dual_mono" in record)
-            # Earlier fixed-target versions measured mono without dual-mono compensation.
-            and all(record.get(key, False if key == "dual_mono" else None) == value for key, value in settings.items())
-        ):
+        if not locked and is_record_up_to_date(record, settings):
             return FileResult("skipped")
 
-        reference = reference_loudness(measure_reference(name) for name, value in stamps.items() if value is not None)
-        target = config["target_lufs"] if reference is None else reference
         check_cancelled(cancel)
         source = store.original(filename) if config["backup_originals"] or locked else None
         if source is None:
@@ -212,19 +190,19 @@ def _run_batch(filenames, store, config, manual_files, control, ffmpeg) -> dict:
         with tempfile.NamedTemporaryFile(dir=media_dir, prefix=".__sentenceaudio_", suffix=media_path.suffix, delete=False) as output:
             temp_path = Path(output.name)
         try:
-            actual = normalize_audio(ffmpeg, source, temp_path, dict(config, target_lufs=target), cancel=cancel)
+            actual = normalize_audio(ffmpeg, source, temp_path, config, cancel=cancel)
             current_stat = media_path.stat()
             if (current_stat.st_ino, current_stat.st_size, current_stat.st_mtime_ns) != (
                 original_stat.st_ino, original_stat.st_size, original_stat.st_mtime_ns
             ):
-                raise RuntimeError("音频在处理期间已更改，请重新处理。")
+                raise RuntimeError("Audio file changed while processing; please retry.")
             check_cancelled(cancel)
             os.replace(temp_path, media_path)
         finally:
             temp_path.unlink(missing_ok=True)
-        record = dict(settings, references=stamps, actual_lufs=actual, effective_target_lufs=target)
-        deviation = f"{filename} · 实测 {actual:.1f} / 目标 {target:.1f} LUFS" if abs(actual - target) > 1.0 else ""
-        return FileResult("done", record, reference is not None, deviation)
+        record = dict(settings, references={}, actual_lufs=actual, effective_target_lufs=target)
+        deviation = f"{filename} · measured {actual:.1f} / target {target:.1f} LUFS" if abs(actual - target) > 1.0 else ""
+        return FileResult("done", record, deviation)
 
     dirty = 0
     last_saved = monotonic()
@@ -247,7 +225,7 @@ def _run_batch(filenames, store, config, manual_files, control, ffmpeg) -> dict:
             last_saved = monotonic()
 
     max_workers = min(worker_count(config), max(1, total))
-    pending = iter(sorted(filenames.items()))
+    pending = iter(unique_names)
     last_file = ""
     try:
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="SentenceAudio") as pool:
@@ -255,11 +233,10 @@ def _run_batch(filenames, store, config, manual_files, control, ffmpeg) -> dict:
 
             def fill_slots() -> None:
                 while len(running) < max_workers and not cancel.is_set():
-                    item = next(pending, None)
-                    if item is None:
+                    filename = next(pending, None)
+                    if filename is None:
                         break
-                    filename, references = item
-                    future = pool.submit(process_one, filename, references, state.get(filename))
+                    future = pool.submit(process_one, filename, state.get(filename))
                     running[future] = filename
 
             fill_slots()
@@ -278,14 +255,13 @@ def _run_batch(filenames, store, config, manual_files, control, ffmpeg) -> dict:
                         if outcome.record is not None:
                             state[filename] = outcome.record
                             dirty += 1
-                            result["matched"] += outcome.matched
                         if outcome.deviation:
                             result["deviations"].append(outcome.deviation)
                     result["completed"] += 1
                     last_file = filename
                 control.update(ProcessingProgress(
                     total, result["completed"], result["done"],
-                    sum(result[key] for key in ("skipped", "missing", "protected", "locked")),
+                    sum(result[key] for key in ("skipped", "missing", "locked")),
                     len(result["errors"]), last_file,
                 ))
                 checkpoint()

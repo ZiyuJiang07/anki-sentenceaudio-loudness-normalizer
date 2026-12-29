@@ -22,8 +22,6 @@ from aqt.qt import (
     QDesktopServices,
     QDialog,
     QDialogButtonBox,
-    QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHeaderView,
@@ -36,16 +34,13 @@ from aqt.qt import (
     QPushButton,
     QRadioButton,
     QSignalBlocker,
-    QSize,
     QSizePolicy,
     QSpinBox,
-    QStyle,
     Qt,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTimer,
-    QToolButton,
     QUrl,
     QVBoxLayout,
     QWidget,
@@ -53,28 +48,35 @@ from aqt.qt import (
 from aqt.sound import av_player
 from aqt.utils import askUser, qconnect, showInfo, showWarning, tooltip
 
-from .audio import normalize_audio, probe_loudness, reference_loudness
+from .audio import normalize_audio, probe_loudness
 from .backups import BackupStore, is_media_filename
 from .batch_dialog import BatchProgressDialog
 from .processing import (
-    MAX_WORKERS, BatchControl, process_files_worker, processing_config_ready, reference_stamp, resolve_ffmpeg, worker_count,
+    MAX_WORKERS, BatchControl, process_files_worker, processing_config_ready, resolve_ffmpeg, worker_count,
 )
 
 
 ADDON_DIR = Path(__file__).resolve().parent
 USER_FILES_DIR = ADDON_DIR / "user_files"
 SOUND_RE = re.compile(r"\[sound:([^\]]+)\]", re.IGNORECASE)
-LUFS_HELP = (
-    "未选参考音频字段，或参考音频无法测量时，使用这里的响度。",
-    "LUFS 衡量整段音频的平均听感响度。例如，−18 LUFS 比 −22 LUFS 更响。设有可用参考时，以同一笔记的参考音频响度为准。",
-)
 
-_pending_files: dict[str, set[str]] = {}
+OPTIMAL_TRUE_PEAK = -1.5
+OPTIMAL_TARGET_LRA = 7.0
+OPTIMAL_DUAL_MONO = True
+
+_pending_files: set[str] = set()
 _pending_manual_files: set[str] = set()
 _pending_context: tuple[Collection, dict] | None = None
 _active_batch: tuple[Collection, BatchControl] | None = None
 _processing_window: BatchProgressDialog | None = None
 _settings_dialog = None
+
+
+@dataclass(frozen=True)
+class DeckFieldInfo:
+    name: str
+    audio_notes: int
+    note_types: tuple[str, ...]
 
 
 def get_config() -> dict:
@@ -107,21 +109,19 @@ def get_config() -> dict:
                 if not isinstance(names, list):
                     names = []
                 field_names = list(dict.fromkeys(
-                    name for name in names if isinstance(name, str) and name.strip()
+                    name.strip() for name in names if isinstance(name, str) and name.strip()
                 ))
-                reference_field = str(rule.get("reference_field") or "").strip()
                 rules[deck.strip()] = {
                     "field_names": field_names,
-                    "reference_field": reference_field if reference_field not in field_names else "",
                     "include_subdecks": bool(rule.get("include_subdecks", False)),
                 }
 
     return {
         "deck_rules": rules,
         "target_lufs": target_lufs,
-        "true_peak": max(-9.0, min(0.0, float(config.get("true_peak", -1.5)))),
-        "target_lra": float(config.get("target_lra", 7.0)),
-        "dual_mono": bool(config.get("dual_mono", True)),
+        "true_peak": max(-9.0, min(0.0, float(config.get("true_peak", OPTIMAL_TRUE_PEAK)))),
+        "target_lra": float(config.get("target_lra", OPTIMAL_TARGET_LRA)),
+        "dual_mono": bool(config.get("dual_mono", OPTIMAL_DUAL_MONO)),
         "auto_process_new_audio": bool(config.get("auto_process_new_audio", True)),
         "backup_originals": bool(config.get("backup_originals", True)),
         "ffmpeg_path": str(config.get("ffmpeg_path", "ffmpeg")),
@@ -163,6 +163,78 @@ def rule_for_deck(deck_name: str, rules: dict) -> dict | None:
     return None
 
 
+def _matching_deck_ids(col: Collection, deck_name: str, include_subdecks: bool) -> list[int]:
+    prefix = f"{deck_name}::"
+    ids = []
+    try:
+        items = col.decks.all_names_and_ids()
+    except Exception:
+        return []
+    for deck in items:
+        if deck.name == deck_name or (include_subdecks and deck.name.startswith(prefix)):
+            ids.append(deck.id)
+    return ids
+
+
+def discover_deck_fields(col: Collection | None, deck_name: str, include_subdecks: bool = False) -> list[DeckFieldInfo]:
+    """Inspect notes actually inside `deck_name` and rank fields that contain audio first."""
+    if col is None or not deck_name:
+        return []
+    deck_ids = _matching_deck_ids(col, deck_name, include_subdecks)
+    if not deck_ids:
+        return []
+
+    models_by_id: dict[int, tuple[str, list[str]]] = {}
+    try:
+        for model in col.models.all():
+            mid = model.get("id")
+            if mid is not None:
+                field_names = [str(f["name"]) for f in model.get("flds", []) if f.get("name")]
+                models_by_id[int(mid)] = (str(model.get("name") or ""), field_names)
+    except Exception:
+        return []
+
+    id_list = ids2str(deck_ids)
+    try:
+        rows = col.db.all(
+            f"select distinct n.id, n.mid, n.flds from cards c "
+            f"join notes n on c.nid = n.id "
+            f"where c.did in {id_list} or c.odid in {id_list}"
+        )
+    except Exception:
+        return []
+
+    audio_counts: dict[str, int] = defaultdict(int)
+    note_types_by_field: dict[str, set[str]] = defaultdict(set)
+    seen_models: set[int] = set()
+
+    for _nid, mid, flds in rows:
+        info = models_by_id.get(int(mid))
+        if info is None:
+            continue
+        model_name, field_names = info
+        if int(mid) not in seen_models:
+            seen_models.add(int(mid))
+            for fname in field_names:
+                note_types_by_field[fname].add(model_name)
+                audio_counts.setdefault(fname, 0)
+        values = (flds or "").split("\x1f")
+        for fname, val in zip(field_names, values):
+            if val and SOUND_RE.search(val):
+                audio_counts[fname] += 1
+
+    results = [
+        DeckFieldInfo(
+            name=fname,
+            audio_notes=count,
+            note_types=tuple(sorted(n for n in note_types_by_field[fname] if n)),
+        )
+        for fname, count in audio_counts.items()
+    ]
+    results.sort(key=lambda item: (-item.audio_notes, item.name.casefold()))
+    return results
+
+
 def _start_pending_worker() -> None:
     global _active_batch, _pending_context, _processing_window
     if _active_batch is not None or _pending_context is None:
@@ -176,12 +248,12 @@ def _start_pending_worker() -> None:
     _pending_manual_files.clear()
     if col is not mw.col or config != get_config():
         if manual_files and col is mw.col:
-            showInfo("设置已更改，请重新发起批量处理。")
+            showInfo("Settings changed. Please start batch processing again.")
         return
     try:
         store = backup_store_for(col)
     except OSError as exc:
-        showWarning(f"无法读取音频备份信息\n{exc}")
+        showWarning(f"Could not read audio backup state:\n{exc}")
         return
     control = BatchControl(len(filenames))
     _active_batch = (col, control)
@@ -190,7 +262,7 @@ def _start_pending_worker() -> None:
         if _processing_window is not None:
             _processing_window.close()
             _processing_window.deleteLater()
-        progress = BatchProgressDialog(mw, control, min(worker_count(config), len(filenames)))
+        progress = BatchProgressDialog(mw, control, min(worker_count(config), max(1, len(filenames))))
         _processing_window = progress
         progress.show()
 
@@ -211,13 +283,13 @@ def _start_pending_worker() -> None:
             elif result["state_error"] or result["errors"]:
                 errors = result["errors"][:5]
                 if result["state_error"]:
-                    errors.insert(0, f'保存处理记录失败 · {result["state_error"]}')
-                showWarning("SentenceAudio 响度处理出现错误\n\n" + "\n".join(errors))
+                    errors.insert(0, f'Failed to save processing state: {result["state_error"]}')
+                showWarning("Audio loudness normalization encountered errors:\n\n" + "\n".join(errors))
         except Exception as exc:
             if progress is not None:
                 progress.finish_processing(error=str(exc))
             elif mw.col is col:
-                showWarning(f"SentenceAudio 响度处理失败\n\n{exc}")
+                showWarning(f"Audio loudness normalization failed:\n\n{exc}")
         finally:
             if _pending_context is not None:
                 QTimer.singleShot(0, _start_pending_worker)
@@ -242,7 +314,7 @@ def stop_processing_on_close(_collection=None) -> None:
 
 def show_processing_progress() -> None:
     if _processing_window is None:
-        tooltip("当前没有批处理进度可显示。")
+        tooltip("No active batch normalization progress to display.")
         return
     _processing_window.showNormal()
     _processing_window.raise_()
@@ -250,28 +322,26 @@ def show_processing_progress() -> None:
 
 
 def enqueue_files(
-    col: Collection, filenames: dict[str, set[str]], config: dict, *, manual_notification: bool = False
+    col: Collection, filenames: set[str], config: dict, *, manual_notification: bool = False
 ) -> None:
     global _pending_context
     if col is not mw.col or config != get_config():
         if manual_notification and col is mw.col:
-            showInfo("设置已更改，请重新发起批量处理。")
+            showInfo("Settings changed. Please start batch processing again.")
         return
     context = (col, config)
     if _pending_context != context:
         _pending_files.clear()
         _pending_manual_files.clear()
         _pending_context = context
+    _pending_files.update(filenames)
     if manual_notification:
-        _pending_files.update(filenames)
         _pending_manual_files.update(filenames)
-    else:
-        _pending_files.update((name, refs) for name, refs in filenames.items() if name not in _pending_manual_files)
     delay = 0 if manual_notification else max(0, config["delay_ms"])
     QTimer.singleShot(delay, _start_pending_worker)
 
 
-def schedule_files_from_hook(col: Collection, filenames: dict[str, set[str]], config: dict) -> None:
+def schedule_files_from_hook(col: Collection, filenames: set[str], config: dict) -> None:
     active_col = mw.col
     if filenames and active_col is not None and col == active_col:
         mw.taskman.run_on_main(lambda: enqueue_files(active_col, filenames, config))
@@ -283,7 +353,7 @@ def on_note_will_be_added(col: Collection, note, _deck_id) -> None:
         return
 
     def collect():
-        return audio_from_note(note, config) if mw.col is col and note.id else {}
+        return audio_from_note(note, config) if mw.col is col and note.id else set()
 
     def done(future):
         if mw.col is not col:
@@ -291,7 +361,7 @@ def on_note_will_be_added(col: Collection, note, _deck_id) -> None:
         try:
             files = future.result()
         except Exception as exc:
-            showWarning(f"SentenceAudio 无法读取新笔记的牌组：\n\n{exc}")
+            showWarning(f"Could not read deck for new note:\n\n{exc}")
             return
         if files:
             enqueue_files(col, files, config)
@@ -313,14 +383,12 @@ def on_note_will_flush(note) -> None:
     schedule_files_from_hook(note.col, audio_from_note(note, config), config)
 
 
-def audio_from_note_rules(note, rules: Iterable[dict], files: dict[str, set[str]]) -> None:
+def audio_from_note_rules(note, rules: Iterable[dict], files: set[str]) -> None:
     for rule in rules:
-        references = audio_from_fields(note, (rule.get("reference_field", ""),))
-        for name in audio_from_fields(note, rule["field_names"]):
-            files[name].update(references)
+        files.update(audio_from_fields(note, rule["field_names"]))
 
 
-def audio_from_note(note, config: dict) -> dict[str, set[str]]:
+def audio_from_note(note, config: dict) -> set[str]:
     col = note.col
     matching = []
     rules = config["deck_rules"]
@@ -330,7 +398,7 @@ def audio_from_note(note, config: dict) -> dict[str, set[str]]:
             rule = rule_for_deck(col.decks.name(card.odid), rules)
         if rule and rule not in matching:
             matching.append(rule)
-    files = defaultdict(set)
+    files: set[str] = set()
     audio_from_note_rules(note, matching, files)
     return files
 
@@ -357,7 +425,7 @@ def rules_by_matching_note(col: Collection, rules: dict) -> tuple[dict[int, list
 
 def collect_existing_audio(col: Collection, config: dict) -> dict:
     rules_by_note, card_count = rules_by_matching_note(col, config["deck_rules"])
-    files = defaultdict(set)
+    files: set[str] = set()
     for nid, rules in rules_by_note.items():
         audio_from_note_rules(col.get_note(nid), rules, files)
 
@@ -365,9 +433,9 @@ def collect_existing_audio(col: Collection, config: dict) -> dict:
 
 
 def pick_audio_samples(
-    col: Collection, deck: str, field: str, reference_field: str, count: int, previous: set[str]
-) -> list[tuple[Path, tuple[Path, ...]]]:
-    rules = {deck: {"field_names": [field], "include_subdecks": False}}
+    col: Collection, deck: str, field: str, count: int, previous: set[str], *, include_subdecks: bool = False
+) -> list[Path]:
+    rules = {deck: {"field_names": [field], "include_subdecks": include_subdecks}}
     rules_by_note, _ = rules_by_matching_note(col, rules)
     notes = list(rules_by_note)
     shuffle(notes)
@@ -378,7 +446,6 @@ def pick_audio_samples(
     for nid in notes:
         note = col.get_note(nid)
         files = list(audio_from_fields(note, (field,)))
-        references = audio_from_fields(note, (reference_field,))
         shuffle(files)
         for name in files:
             if name in seen:
@@ -387,11 +454,10 @@ def pick_audio_samples(
             path = media_dir / name
             if not path.is_file():
                 continue
-            sample = path, tuple(media_dir / ref for ref in sorted(references - {name}))
             if name in previous:
-                fallback.append(sample)
+                fallback.append(path)
                 continue
-            picked.append(sample)
+            picked.append(path)
             if len(picked) == count:
                 return picked
     return picked + fallback[:count - len(picked)]
@@ -400,48 +466,52 @@ def pick_audio_samples(
 def process_existing_now() -> None:
     col = mw.col
     if col is None:
-        showWarning("当前没有打开 Anki 集合。")
+        showWarning("No Anki collection is currently open.")
         return
     if _processing_window is not None and not _processing_window.finished_processing:
         show_processing_progress()
         return
     if _pending_manual_files:
-        tooltip("批处理已排队，将在当前处理完成后开始。", period=4000)
+        tooltip("Batch normalization is queued and will start after the current run.", period=4000)
         return
 
     config = get_config()
     if not processing_config_ready(config):
-        showWarning("请先在插件设置中选择牌组和音频字段，并填写固定响度。")
+        showWarning("Please configure at least one deck, audio field, and target LUFS in Settings.")
         return
     if not resolve_ffmpeg(config["ffmpeg_path"]):
-        showWarning("找不到 FFmpeg。请在高级设置中选择 FFmpeg 可执行文件。")
+        showWarning("FFmpeg not found. Install FFmpeg (e.g. `brew install ffmpeg` on macOS) and try again.")
         return
 
     def success(result: dict) -> None:
         if col is not mw.col:
             return
         if config != get_config():
-            showInfo("设置已更改，请重新发起批量处理。")
+            showInfo("Settings changed. Please start batch processing again.")
             return
         files = result["files"]
         if not files:
             showInfo(
-                f'已扫描 {result["cards"]} 张卡、{result["notes"]} 条笔记。\n'
-                "没有在所选音频字段中找到文件。"
+                f'Scanned {result["cards"]} cards ({result["notes"]} notes).\n'
+                "No audio files found in the selected fields."
             )
             return
         if not askUser(
-            f"在所选字段中找到 {len(files)} 个音频文件名。处理后会用原文件名写回 Anki 媒体目录。\n\n开始处理？",
+            f"Found {len(files):,} audio files in the configured fields.\n"
+            "Already-normalized files with matching settings will be skipped automatically.\n\n"
+            "Start batch normalization?",
             parent=mw,
             defaultno=True,
-            title="批量处理现有音频",
+            title="Normalize Existing Audio",
         ):
             return
         if _active_batch is not None:
-            tooltip("批处理已排队，将在当前处理完成后开始。", period=4000)
+            tooltip("Batch normalization is queued and will start after the current run.", period=4000)
         enqueue_files(col, files, config, manual_notification=True)
 
-    QueryOp(parent=mw, op=lambda col: collect_existing_audio(col, config), success=success).with_progress("正在扫描目标牌组…").run_in_background()
+    QueryOp(
+        parent=mw, op=lambda col: collect_existing_audio(col, config), success=success
+    ).with_progress("Scanning configured decks…").run_in_background()
 
 
 def all_deck_names() -> list[str]:
@@ -455,32 +525,6 @@ def all_deck_names() -> list[str]:
             return sorted(mw.col.decks.all_names(), key=str.casefold)
         except Exception:
             return []
-
-
-def all_field_names() -> list[str]:
-    if mw.col is None:
-        return []
-    names: set[str] = set()
-    try:
-        for model in mw.col.models.all():
-            for field in model.get("flds", []):
-                name = field.get("name")
-                if name:
-                    names.add(str(name))
-    except Exception:
-        pass
-    return sorted(names, key=str.casefold)
-
-
-def information_button(title: str, detail: str, parent: QWidget) -> QToolButton:
-    info = QToolButton()
-    info.setIcon(info.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxInformation))
-    info.setIconSize(QSize(16, 16))
-    info.setAutoRaise(True)
-    info.setAccessibleName(f"{title}说明")
-    info.setToolTip(detail)
-    qconnect(info.clicked, lambda: showInfo(detail, parent=parent))
-    return info
 
 
 class HintLabel(QLabel):
@@ -526,59 +570,108 @@ class HintLabel(QLabel):
         self._sync_minimum_height()
 
 
-def add_parameter_row(form: QFormLayout, title: str, control: QWidget, summary: str, detail: str) -> None:
-    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-    caption = QWidget()
-    caption_row = QHBoxLayout(caption)
-    caption_row.setContentsMargins(0, 0, 0, 0)
-    caption_row.setSpacing(4)
-    label = QLabel(title)
-    label.setBuddy(control)
-    caption_row.addWidget(label)
-    caption_row.addWidget(information_button(title, detail, form.parentWidget()))
+class FieldPickerDialog(QDialog):
+    """Deck-aware field picker that surfaces only fields actually containing audio by default."""
 
-    # Wrap control + HintLabel in a QWidget rather than a nested QVBoxLayout:
-    # on macOS Qt 6, QFormLayout miscomputes height-for-width and clips wrapped hints.
-    container = QWidget()
-    container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-    value = QVBoxLayout(container)
-    value.setContentsMargins(0, 0, 0, 0)
-    value.setSpacing(4)
-    value.addWidget(control)
-    value.addWidget(HintLabel(summary))
-    form.addRow(caption, container)
+    def __init__(
+        self,
+        deck_name: str,
+        field_infos: list[DeckFieldInfo],
+        selected: list[str],
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(f"Select Audio Fields — {deck_name}")
+        self.resize(460, 360)
+        self._field_infos = field_infos
+        self._checked: set[str] = set(selected)
 
+        layout = QVBoxLayout(self)
+        audio_only = [info for info in field_infos if info.audio_notes > 0]
+        if audio_only:
+            subtitle = f"Found {len(audio_only)} field(s) with audio in \"{deck_name}\":"
+        else:
+            subtitle = f"No audio files detected yet in \"{deck_name}\". Showing all fields in this deck:"
+        intro = QLabel(subtitle)
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
 
-def add_advanced_loudness_rows(form: QFormLayout) -> tuple[QDoubleSpinBox, QDoubleSpinBox, QCheckBox]:
-    true_peak = QDoubleSpinBox()
-    true_peak.setRange(-9.0, 0.0)
-    true_peak.setDecimals(1)
-    true_peak.setSingleStep(0.5)
-    true_peak.setSuffix(" dBTP")
-    add_parameter_row(
-        form, "True Peak", true_peak,
-        "给声音最响的一瞬间留出余量。",
-        "True Peak 是音频的真峰值上限。上限越低，留给编码和播放的余量越大。",
-    )
+        self.list_widget = QListWidget()
+        self.list_widget.setAccessibleName("Target audio fields")
+        qconnect(self.list_widget.itemChanged, self._on_item_changed)
+        layout.addWidget(self.list_widget, 1)
 
-    lra = QDoubleSpinBox()
-    lra.setRange(1.0, 50.0)
-    lra.setDecimals(1)
-    lra.setSingleStep(0.5)
-    lra.setSuffix(" LU")
-    add_parameter_row(
-        form, "目标 LRA", lra,
-        "用来设定轻声和响声之间的响度差距。",
-        "LRA 指响度范围。FFmpeg 在能直接调整增益时会保留音频原有的动态。",
-    )
+        self.show_all_checkbox = QCheckBox("Show fields without audio in this deck")
+        self.show_all_checkbox.setChecked(not audio_only)
+        self.show_all_checkbox.setVisible(bool(audio_only) and len(audio_only) < len(field_infos))
+        qconnect(self.show_all_checkbox.toggled, lambda _checked: self._populate())
+        layout.addWidget(self.show_all_checkbox)
 
-    dual_mono = QCheckBox("启用单声道响度补偿")
-    add_parameter_row(
-        form, "Dual Mono", dual_mono,
-        "按单声道音频在耳机两边播放时的听感测量。",
-        "仅补偿单声道音频的响度测量。导出时保留原始声道数。",
-    )
-    return true_peak, lra, dual_mono
+        footer = QHBoxLayout()
+        if audio_only:
+            select_all_btn = QPushButton("Select All Audio Fields")
+            select_all_btn.setAutoDefault(False)
+            qconnect(select_all_btn.clicked, self._select_all_audio)
+            footer.addWidget(select_all_btn)
+        footer.addStretch()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        qconnect(buttons.accepted, self.accept)
+        qconnect(buttons.rejected, self.reject)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
+
+        self._populate()
+
+    def _populate(self) -> None:
+        show_all = self.show_all_checkbox.isChecked()
+        known_names = {info.name for info in self._field_infos}
+        with QSignalBlocker(self.list_widget):
+            self.list_widget.clear()
+            for info in self._field_infos:
+                if not show_all and info.audio_notes == 0 and info.name not in self._checked:
+                    continue
+                if info.audio_notes > 0:
+                    note_word = "note" if info.audio_notes == 1 else "notes"
+                    meta = f"{info.audio_notes:,} {note_word} with audio"
+                else:
+                    meta = "no audio yet"
+                if info.note_types:
+                    types_str = ", ".join(info.note_types[:2])
+                    if len(info.note_types) > 2:
+                        types_str += ", …"
+                    label = f"{info.name}   ({meta} · {types_str})"
+                else:
+                    label = f"{info.name}   ({meta})"
+                item = QListWidgetItem(label, self.list_widget)
+                item.setData(Qt.ItemDataRole.UserRole, info.name)
+                item.setCheckState(
+                    Qt.CheckState.Checked if info.name in self._checked else Qt.CheckState.Unchecked
+                )
+            # Preserve any previously saved field not currently found in this deck.
+            for extra in sorted(self._checked - known_names, key=str.casefold):
+                item = QListWidgetItem(f"{extra}   (saved)", self.list_widget)
+                item.setData(Qt.ItemDataRole.UserRole, extra)
+                item.setCheckState(Qt.CheckState.Checked)
+
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        name = item.data(Qt.ItemDataRole.UserRole)
+        if not name:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._checked.add(name)
+        else:
+            self._checked.discard(name)
+
+    def _select_all_audio(self) -> None:
+        for info in self._field_infos:
+            if info.audio_notes > 0:
+                self._checked.add(info.name)
+        self._populate()
+
+    def selected_fields(self) -> list[str]:
+        order = {info.name: idx for idx, info in enumerate(self._field_infos)}
+        return sorted(self._checked, key=lambda name: (order.get(name, 10**9), name.casefold()))
 
 
 @dataclass(frozen=True)
@@ -586,7 +679,6 @@ class PreviewSample:
     name: str
     snapshot: Path
     from_backup: bool
-    references: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -595,7 +687,6 @@ class PreviewResult:
     path: Path
     actual: float
     target: float
-    from_reference: bool
 
 
 class AudioPreview(QWidget):
@@ -605,7 +696,6 @@ class AudioPreview(QWidget):
         self._collection = mw.col
         self._temp = None
         self._samples: list[PreviewSample] = []
-        self._sample_reference_field = ""
         self._rendered: dict[Path, PreviewResult] = {}
         self._original_levels: dict[tuple[Path, str, bool], float | None] = {}
         self._busy = False
@@ -613,102 +703,95 @@ class AudioPreview(QWidget):
         self._legacy_playing = False
 
         layout = QVBoxLayout(self)
-        intro = QLabel("每次从所选牌组的一个字段中抽样。试听使用临时副本。")
+        intro = QLabel("Sample clips from a deck and compare original vs. normalized playback using your target loudness.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        panels = QHBoxLayout()
-        panels.addWidget(self._sample_panel(), 1)
-        panels.addWidget(self._parameter_panel(), 1)
-        layout.addLayout(panels, 1)
+        self.target_summary = QLabel()
+        layout.addWidget(self.target_summary)
 
-        playback = QHBoxLayout()
-        self.original_button = QPushButton("播放原始音频")
-        self.processed_button = QPushButton("播放处理后音频")
-        self.stop_button = QPushButton("停止")
-        qconnect(self.original_button.clicked, self._play_original)
-        qconnect(self.processed_button.clicked, self._play_processed)
-        qconnect(self.stop_button.clicked, self._stop)
-        for button in (self.original_button, self.processed_button, self.stop_button):
-            playback.addWidget(button)
-        playback.addStretch()
-        layout.addLayout(playback)
-
-        self.original_level = QLabel("原始音频 LUFS · 待抽样")
-        layout.addWidget(self.original_level)
-        self.status = QLabel()
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        qconnect(self.deck_choice.currentTextChanged, self._change_deck)
-        qconnect(self.field_choice.currentTextChanged, lambda _field: self._clear_samples())
-        qconnect(self.sample_list.currentRowChanged, lambda _row: self._change_sample())
-        self._update_buttons()
-
-    def _sample_panel(self) -> QWidget:
-        panel = QGroupBox("抽样")
-        layout = QVBoxLayout(panel)
+        panel = QGroupBox("Sample Clips")
+        panel_layout = QVBoxLayout(panel)
         form = QFormLayout()
-        layout.addLayout(form)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        panel_layout.addLayout(form)
 
         self.deck_choice = QComboBox()
-        self.deck_choice.setPlaceholderText("选择牌组")
+        self.deck_choice.setPlaceholderText("Select deck")
         self.deck_choice.addItems(self.settings._deck_names)
         self.deck_choice.setCurrentIndex(-1)
+
         self.field_choice = QComboBox()
-        self.field_choice.setPlaceholderText("选择一个字段")
-        for name, combo in (("抽样牌组", self.deck_choice), ("抽样字段", self.field_choice)):
+        self.field_choice.setPlaceholderText("Select audio field")
+        for name, combo in (("Deck", self.deck_choice), ("Audio field", self.field_choice)):
             combo.setAccessibleName(name)
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(10)
+            combo.setMinimumContentsLength(14)
             form.addRow(name, combo)
 
         sample_row = QHBoxLayout()
         self.sample_count = QSpinBox()
-        self.sample_count.setAccessibleName("抽样数量")
+        self.sample_count.setAccessibleName("Sample count")
         self.sample_count.setRange(1, 30)
         self.sample_count.setValue(3)
         sample_row.addWidget(self.sample_count)
-        self.sample_button = QPushButton("随机抽样")
+        self.sample_button = QPushButton("Sample Clips")
         self.sample_button.setAutoDefault(False)
         qconnect(self.sample_button.clicked, self._pick_samples)
         sample_row.addWidget(self.sample_button)
         sample_row.addStretch()
-        form.addRow("抽样数量", sample_row)
+        form.addRow("Samples", sample_row)
 
-        self.results_label = QLabel("样本")
-        layout.addWidget(self.results_label)
+        self.results_label = QLabel("Samples")
+        panel_layout.addWidget(self.results_label)
         self.sample_list = QListWidget()
-        self.sample_list.setAccessibleName("试听样本")
-        layout.addWidget(self.sample_list, 1)
-        self.sample_label = QLabel("尚未抽样" if self._collection is not None else "请先打开 Anki 集合。")
+        self.sample_list.setAccessibleName("Sampled audio clips")
+        panel_layout.addWidget(self.sample_list, 1)
+        self.sample_label = QLabel("Not sampled yet." if self._collection is not None else "Please open an Anki collection.")
         self.sample_label.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.sample_label)
-        return panel
+        panel_layout.addWidget(self.sample_label)
+        layout.addWidget(panel, 1)
 
-    def _parameter_panel(self) -> QWidget:
-        panel = QGroupBox("试听参数")
-        layout = QVBoxLayout(panel)
-        form = QFormLayout()
-        layout.addLayout(form)
-        self.lufs_edit = QLineEdit()
-        self.lufs_edit.setPlaceholderText("例如 -18")
-        add_parameter_row(form, "目标响度（LUFS）", self.lufs_edit, *LUFS_HELP)
-        self.true_peak_spin, self.lra_spin, self.dual_mono = add_advanced_loudness_rows(form)
-        settings = self.settings
-        for control, main in ((self.true_peak_spin, settings.true_peak_spin), (self.lra_spin, settings.lra_spin)):
-            qconnect(main.valueChanged, control.setValue)
-            qconnect(control.valueChanged, main.setValue)
-            qconnect(control.valueChanged, lambda _value: self.refresh_result())
-        qconnect(settings.dual_mono.toggled, self.dual_mono.setChecked)
-        qconnect(self.dual_mono.toggled, settings.dual_mono.setChecked)
-        qconnect(self.dual_mono.toggled, lambda _checked: self.refresh_result())
-        qconnect(self.dual_mono.toggled, lambda _checked: self._update_original_level())
-        qconnect(settings.lufs_edit.textChanged, self.lufs_edit.setText)
-        qconnect(self.lufs_edit.textChanged, settings.lufs_edit.setText)
-        qconnect(self.lufs_edit.textChanged, lambda _text: self.refresh_result())
-        layout.addStretch()
-        return panel
+        playback = QHBoxLayout()
+        self.original_button = QPushButton("Play Original")
+        self.processed_button = QPushButton("Play Normalized")
+        self.stop_button = QPushButton("Stop")
+        for button in (self.original_button, self.processed_button, self.stop_button):
+            button.setAutoDefault(False)
+            playback.addWidget(button)
+        playback.addStretch()
+        qconnect(self.original_button.clicked, self._play_original)
+        qconnect(self.processed_button.clicked, self._play_processed)
+        qconnect(self.stop_button.clicked, self._stop)
+        layout.addLayout(playback)
+
+        self.original_level = QLabel("Original: —")
+        layout.addWidget(self.original_level)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        qconnect(self.deck_choice.currentTextChanged, self._change_deck)
+        qconnect(self.field_choice.currentTextChanged, lambda _field: self._clear_samples())
+        qconnect(self.sample_list.currentRowChanged, lambda _row: self._change_sample())
+        qconnect(self.settings.lufs_edit.textChanged, lambda _text: self._update_target_summary())
+        self._update_target_summary()
+        self._update_buttons()
+
+    def _update_target_summary(self) -> None:
+        raw = self.settings.lufs_edit.text().strip()
+        try:
+            lufs = float(raw)
+            lufs_text = f"{lufs:.1f} LUFS" if -70.0 <= lufs <= -5.0 else "invalid"
+        except ValueError:
+            lufs_text = "not set"
+        cfg = self.settings._config
+        dual = "on" if cfg["dual_mono"] else "off"
+        self.target_summary.setText(
+            f"Active target: {lufs_text}  (Optimal defaults: True Peak {cfg['true_peak']:.1f} dBTP · "
+            f"LRA {cfg['target_lra']:.1f} LU · Dual Mono {dual})"
+        )
+        self.refresh_result()
 
     def _current_rules(self) -> dict:
         try:
@@ -719,18 +802,18 @@ class AudioPreview(QWidget):
     def _change_deck(self, deck: str) -> None:
         rule = rule_for_deck(deck, self._current_rules()) or {}
         preferred = rule.get("field_names", [])
+        include_subdecks = bool(rule.get("include_subdecks", False))
+        discovered = self.settings._deck_fields(deck, include_subdecks)
+        audio_fields = [info.name for info in discovered if info.audio_notes > 0]
+        if not audio_fields:
+            audio_fields = [info.name for info in discovered]
+        choices = list(dict.fromkeys([*preferred, *audio_fields]))
         with QSignalBlocker(self.field_choice):
             self.field_choice.clear()
-            if deck:
-                self.field_choice.addItems(list(dict.fromkeys([*preferred, *self.settings._field_names])))
-                self.field_choice.setCurrentIndex(0 if preferred else -1)
+            if deck and choices:
+                self.field_choice.addItems(choices)
+                self.field_choice.setCurrentIndex(0)
         self._clear_samples()
-
-    def _reference_field(self) -> str:
-        rule = rule_for_deck(self.deck_choice.currentText(), self._current_rules())
-        if rule and self.field_choice.currentText() in rule["field_names"]:
-            return rule.get("reference_field", "")
-        return ""
 
     def _selected_sample(self) -> PreviewSample | None:
         row = self.sample_list.currentRow()
@@ -741,10 +824,10 @@ class AudioPreview(QWidget):
         sample = self._selected_sample()
         self.status.clear()
         if sample is not None:
-            self.sample_label.setText("来源 · 原始备份" if sample.from_backup else "来源 · 当前媒体文件")
+            self.sample_label.setText("Source: Original backup" if sample.from_backup else "Source: Current media file")
             self.refresh_result()
         else:
-            self.sample_label.setText("尚未抽样" if self._collection is not None else "请先打开 Anki 集合。")
+            self.sample_label.setText("Not sampled yet." if self._collection is not None else "Please open an Anki collection.")
         self._update_buttons()
         self._update_original_level()
 
@@ -773,12 +856,12 @@ class AudioPreview(QWidget):
                 return
             self._update_buttons()
             if self._collection is not mw.col:
-                self.status.setText("Anki 集合已切换，请重新打开设置。")
+                self.status.setText("Anki collection changed. Please reopen Settings.")
                 return
             try:
                 success(future.result())
             except Exception as exc:
-                self.status.setText(f"试听失败\n{exc}")
+                self.status.setText(f"Preview failed:\n{exc}")
             else:
                 self._update_original_level()
 
@@ -794,7 +877,6 @@ class AudioPreview(QWidget):
         try:
             path.unlink(missing_ok=True)
         except OSError:
-            # The player can keep a preview file open until playback stops.
             pass
 
     def _clear_samples(self) -> None:
@@ -807,7 +889,7 @@ class AudioPreview(QWidget):
         self._rendered.clear()
         self._original_levels.clear()
         self.sample_list.clear()
-        self.results_label.setText("样本")
+        self.results_label.setText("Samples")
         self.status.clear()
         self._update_buttons()
 
@@ -822,7 +904,8 @@ class AudioPreview(QWidget):
         self._stop()
         deck = self.deck_choice.currentText()
         field = self.field_choice.currentText()
-        reference_field = self._reference_field()
+        rule = rule_for_deck(deck, self._current_rules()) or {}
+        include_subdecks = bool(rule.get("include_subdecks", False))
         count = self.sample_count.value()
         previous = {sample.name for sample in self._samples}
         directory = self._temp.name
@@ -832,10 +915,10 @@ class AudioPreview(QWidget):
         def task():
             samples = []
             try:
-                for media, references in pick_audio_samples(col, deck, field, reference_field, count, previous):
-                    backup = store.original(media.name)
+                for media in pick_audio_samples(col, deck, field, count, previous, include_subdecks=include_subdecks):
+                    backup = store.original(media.name) if store is not None else None
                     snapshot = self._temporary_file(directory, media.suffix)
-                    samples.append(PreviewSample(media.name, snapshot, backup is not None, references))
+                    samples.append(PreviewSample(media.name, snapshot, backup is not None))
                     shutil.copyfile(backup or media, snapshot)
             except OSError:
                 for sample in samples:
@@ -845,17 +928,16 @@ class AudioPreview(QWidget):
 
         def success(result):
             self._clear_samples()
-            self.results_label.setText(f"样本（{len(result)} / {count}）")
+            self.results_label.setText(f"Samples ({len(result)} / {count})")
             if result:
                 self._samples = result
-                self._sample_reference_field = reference_field
                 self.sample_list.addItems([sample.name for sample in result])
                 self.sample_list.setCurrentRow(0)
             else:
-                self.status.setText("在所选牌组和字段中没有找到可试听的音频。")
+                self.status.setText("No playable audio files found in the selected deck and field.")
             self._update_buttons()
 
-        self._run_preview_task(task, success, "正在随机抽样…", uses_collection=True)
+        self._run_preview_task(task, success, "Sampling clips…", uses_collection=True)
 
     def _play_original(self) -> None:
         sample = self._selected_sample()
@@ -866,22 +948,17 @@ class AudioPreview(QWidget):
         sample = self._selected_sample()
         if sample is None or self._busy:
             return
-        if self._reference_field() != self._sample_reference_field:
-            self._clear_samples()
-            self.status.setText("参考音频字段已调整，请重新抽样。")
-            return
         try:
             config = self.settings._audio_settings()
             ffmpeg = resolve_ffmpeg(config["ffmpeg_path"])
             if not ffmpeg:
-                raise ValueError("找不到 FFmpeg。请前往高级设置检查路径。")
+                raise ValueError("FFmpeg not found. Install FFmpeg (e.g. `brew install ffmpeg` on macOS).")
         except ValueError as exc:
             self.status.setText(str(exc))
             return
         source = sample.snapshot
-        settings = dict(config, references={path: reference_stamp(path) for path in sample.references})
         rendered = self._rendered.get(source)
-        if rendered is not None and settings == rendered.settings:
+        if rendered is not None and config == rendered.settings:
             self.refresh_result(play=True)
             return
 
@@ -890,10 +967,8 @@ class AudioPreview(QWidget):
         def task():
             output = self._temporary_file(str(source.parent), source.suffix)
             try:
-                reference = reference_loudness(probe_loudness(ffmpeg, path, config) for path in sample.references)
-                target = config["target_lufs"] if reference is None else reference
-                actual = normalize_audio(ffmpeg, source, output, dict(config, target_lufs=target))
-                return PreviewResult(settings, output, actual, target, reference is not None)
+                actual = normalize_audio(ffmpeg, source, output, config)
+                return PreviewResult(config, output, actual, config["target_lufs"])
             except Exception:
                 self._discard(output)
                 raise
@@ -904,7 +979,7 @@ class AudioPreview(QWidget):
             self._rendered[source] = result
             self.refresh_result(play=True)
 
-        self._run_preview_task(task, success, "正在生成试听…", uses_collection=False)
+        self._run_preview_task(task, success, "Normalizing preview clip…", uses_collection=False)
 
     def refresh_result(self, *, play: bool = False) -> None:
         sample = self._selected_sample()
@@ -914,41 +989,43 @@ class AudioPreview(QWidget):
         if rendered is None:
             return
         try:
-            current = dict(
-                self.settings._audio_settings(), references={path: reference_stamp(path) for path in sample.references}
-            )
+            current = self.settings._audio_settings()
         except ValueError:
             current = None
         if current != rendered.settings:
-            self.status.setText("参数已调整。点击「播放处理后音频」生成新的试听。")
+            self.status.setText("Target loudness changed. Click \"Play Normalized\" to re-render.")
             return
-        target_source = "参考" if rendered.from_reference else "固定目标"
-        self.status.setText(f"处理后 {rendered.actual:.1f} LUFS（{target_source} {rendered.target:.1f} LUFS）")
+        self.status.setText(f"Normalized: {rendered.actual:.1f} LUFS (target {rendered.target:.1f} LUFS)")
         if play and self.isVisible():
             self._play(rendered.path)
 
     def _update_original_level(self) -> None:
         sample = self._selected_sample()
         if sample is None:
-            self.original_level.setText("原始音频 LUFS · 待抽样")
+            self.original_level.setText("Original: —")
             return
         if self._busy or self._closed or not self.isVisible():
             return
-        ffmpeg = resolve_ffmpeg(self.settings.ffmpeg_edit.text())
+        cfg = self.settings._config
+        ffmpeg = resolve_ffmpeg(cfg["ffmpeg_path"])
         if not ffmpeg:
-            self.original_level.setText("原始音频 LUFS · 未找到 FFmpeg")
+            self.original_level.setText("Original: FFmpeg not found")
             return
-        dual_mono = self.dual_mono.isChecked()
+        dual_mono = cfg["dual_mono"]
         key = sample.snapshot, ffmpeg, dual_mono
         if key in self._original_levels:
             level = self._original_levels[key]
-            text = f"{level:.1f} LUFS" if level is not None else "无法测量"
-            self.original_level.setText(f"原始音频 · {text}")
+            text = f"{level:.1f} LUFS" if level is not None else "unmeasurable"
+            self.original_level.setText(f"Original: {text}")
             return
 
-        self.original_level.setText("原始音频 LUFS · 正在测量…")
-        # The input measurement is independent of the normalization target.
-        config = {"target_lufs": -18.0, "true_peak": -1.5, "target_lra": 7.0, "dual_mono": dual_mono}
+        self.original_level.setText("Original: measuring…")
+        config = {
+            "target_lufs": -18.0,
+            "true_peak": cfg["true_peak"],
+            "target_lra": cfg["target_lra"],
+            "dual_mono": dual_mono,
+        }
 
         def success(level):
             self._original_levels[key] = level
@@ -965,7 +1042,7 @@ class AudioPreview(QWidget):
                 av_player.play_file(str(path))
                 self._legacy_playing = True
         except Exception as exc:
-            self.status.setText(f"播放失败\n{exc}")
+            self.status.setText(f"Playback failed:\n{exc}")
 
     def _stop(self) -> None:
         try:
@@ -975,39 +1052,34 @@ class AudioPreview(QWidget):
             elif self._legacy_playing:
                 av_player.stop_and_clear_queue()
                 self._legacy_playing = False
-        except Exception as exc:
-            if not self._closed:
-                self.status.setText(f"停止试听失败\n{exc}")
-
-    def select_default_deck(self) -> None:
-        if not self.deck_choice.currentText():
-            for name in self._current_rules():
-                if self.deck_choice.findText(name) >= 0:
-                    self.deck_choice.setCurrentText(name)
-                    break
+        except Exception:
+            pass
 
     def tab_changed(self) -> None:
         if self.isVisible():
-            self.select_default_deck()
-            if self._samples and not self._busy and self._reference_field() != self._sample_reference_field:
-                self._clear_samples()
-                self.status.setText("参考音频字段已调整，请重新抽样。")
-            else:
-                self.refresh_result()
-                self._update_original_level()
+            self._update_target_summary()
+            self._update_original_level()
         else:
             self._stop()
+
+    def select_default_deck(self) -> None:
+        for deck, rule in self.settings._config["deck_rules"].items():
+            if self.deck_choice.findText(deck) >= 0:
+                self.deck_choice.setCurrentText(deck)
+                if rule["field_names"] and self.field_choice.findText(rule["field_names"][0]) >= 0:
+                    self.field_choice.setCurrentText(rule["field_names"][0])
+                break
+
+    def _clean_temp(self) -> None:
+        if self._temp is not None:
+            self._temp.cleanup()
+            self._temp = None
 
     def finish(self) -> None:
         self._closed = True
         self._stop()
         if not self._busy:
             self._clean_temp()
-
-    def _clean_temp(self) -> None:
-        if self._temp is not None:
-            QTimer.singleShot(250, self._temp.cleanup)
-            self._temp = None
 
 
 class BackupPage(QWidget):
@@ -1021,24 +1093,22 @@ class BackupPage(QWidget):
         self._overview_request = 0
 
         layout = QVBoxLayout(self)
-        overview = QGroupBox("备份概览")
+
+        overview = QGroupBox("Backup Overview")
         summary = QVBoxLayout(overview)
         metrics = QHBoxLayout()
         summary.addLayout(metrics)
         self.count, self.size, self.enabled_status = (
-            self._add_metric(metrics, title) for title in ("已备份音频", "占用空间", "备份状态")
+            self._add_metric(metrics, title) for title in ("Backed-up Files", "Disk Usage", "Status")
         )
         actions = QHBoxLayout()
-        self.enabled = QCheckBox("保留原始音频备份")
-        qconnect(self.enabled.toggled, lambda enabled: self.enabled_status.setText("已启用" if enabled else "已关闭"))
+        self.enabled = QCheckBox("Keep original audio backups (recommended)")
+        qconnect(self.enabled.toggled, lambda enabled: self.enabled_status.setText("Enabled" if enabled else "Disabled"))
         actions.addWidget(self.enabled)
-        actions.addWidget(information_button(
-            "原始音频备份", "备份保留第一次标准化前的原始音频，可用于试听、还原或重新处理。", self,
-        ))
         actions.addStretch()
-        self.open_folder = QPushButton("打开目录")
-        self.open_profile_backups = QPushButton("打开 Profile 备份目录")
-        self.link_legacy = QPushButton("关联旧版备份")
+        self.open_folder = QPushButton("Open Folder")
+        self.open_profile_backups = QPushButton("Open Profile Backups")
+        self.link_legacy = QPushButton("Link Legacy Backups")
         qconnect(self.open_folder.clicked, lambda: self._open_directory(self.store.backup_dir))
         qconnect(self.open_profile_backups.clicked, lambda: self._open_directory(self.store.profile_backup_dir))
         qconnect(self.link_legacy.clicked, self._associate_legacy)
@@ -1051,14 +1121,14 @@ class BackupPage(QWidget):
         summary.addLayout(actions)
         layout.addWidget(overview)
 
-        restore = QGroupBox("还原原始音频")
+        restore = QGroupBox("Restore Originals")
         self.restore_options = QVBoxLayout(restore)
-        hint = QLabel("还原锁定 · 自动标准化会跳过已还原的文件。手动批处理仍可重新标准化。")
+        hint = QLabel("Restored files are locked against automatic normalization, and can still be normalized manually.")
         hint.setWordWrap(True)
         self.restore_options.addWidget(hint)
-        self.selected_scope = QRadioButton("指定牌组和字段")
-        self.configured_scope = QRadioButton("所有已配置的牌组和字段")
-        self.profile_scope = QRadioButton("当前 Profile 的所有备份")
+        self.selected_scope = QRadioButton("Selected deck and field")
+        self.configured_scope = QRadioButton("All configured decks and fields")
+        self.profile_scope = QRadioButton("All backups in this profile")
         for option in (self.selected_scope, self.configured_scope, self.profile_scope):
             self.restore_options.addWidget(option)
         self.selected_scope.setChecked(True)
@@ -1069,14 +1139,12 @@ class BackupPage(QWidget):
         selectors = QHBoxLayout()
         scope_layout.addLayout(selectors)
         self.deck_choice = QComboBox()
-        self.deck_choice.setPlaceholderText("选择牌组")
+        self.deck_choice.setPlaceholderText("Select deck")
         self.deck_choice.addItems(settings._deck_names)
         self.deck_choice.setCurrentIndex(-1)
         self.field_choice = QComboBox()
-        self.field_choice.setPlaceholderText("选择字段")
-        self.field_choice.addItems(settings._field_names)
-        self.field_choice.setCurrentIndex(-1)
-        for title, combo in (("目标牌组", self.deck_choice), ("音频字段", self.field_choice)):
+        self.field_choice.setPlaceholderText("Select audio field")
+        for title, combo in (("Deck", self.deck_choice), ("Audio field", self.field_choice)):
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(12)
             column = QVBoxLayout()
@@ -1085,12 +1153,14 @@ class BackupPage(QWidget):
             column.addWidget(label)
             column.addWidget(combo)
             selectors.addLayout(column, 1)
-        self.include_subdecks = QCheckBox("包含子牌组")
+        self.include_subdecks = QCheckBox("Include subdecks")
         scope_layout.addWidget(self.include_subdecks)
         qconnect(self.selected_scope.toggled, self.scope_fields.setEnabled)
+        qconnect(self.deck_choice.currentTextChanged, self._refresh_fields_for_deck)
+        qconnect(self.include_subdecks.toggled, lambda _checked: self._refresh_fields_for_deck(self.deck_choice.currentText()))
         self.restore_options.addWidget(self.scope_fields)
 
-        self.restore_button = QPushButton("还原原始音频…")
+        self.restore_button = QPushButton("Restore Originals…")
         self.restore_button.setAutoDefault(False)
         self.restore_button.setEnabled(self.store is not None)
         qconnect(self.restore_button.clicked, self._start_restore)
@@ -1114,12 +1184,30 @@ class BackupPage(QWidget):
         row.addLayout(column, 1)
         return value
 
+    def _refresh_fields_for_deck(self, deck: str) -> None:
+        current = self.field_choice.currentText()
+        discovered = self.settings._deck_fields(deck, self.include_subdecks.isChecked())
+        audio_fields = [info.name for info in discovered if info.audio_notes > 0]
+        if not audio_fields:
+            audio_fields = [info.name for info in discovered]
+        rule = rule_for_deck(deck, self.settings._config["deck_rules"]) or {}
+        choices = list(dict.fromkeys([*rule.get("field_names", []), *audio_fields]))
+        with QSignalBlocker(self.field_choice):
+            self.field_choice.clear()
+            if deck and choices:
+                self.field_choice.addItems(choices)
+                idx = self.field_choice.findText(current)
+                self.field_choice.setCurrentIndex(idx if idx >= 0 else 0)
+
     def select_default_scope(self) -> None:
         for deck, rule in self.settings._config["deck_rules"].items():
             if self.deck_choice.findText(deck) >= 0 and rule["field_names"]:
-                self.deck_choice.setCurrentText(deck)
-                self.field_choice.setCurrentText(rule["field_names"][0])
                 self.include_subdecks.setChecked(rule["include_subdecks"])
+                self.deck_choice.setCurrentText(deck)
+                self._refresh_fields_for_deck(deck)
+                idx = self.field_choice.findText(rule["field_names"][0])
+                if idx >= 0:
+                    self.field_choice.setCurrentIndex(idx)
                 break
 
     def refresh(self) -> None:
@@ -1128,7 +1216,7 @@ class BackupPage(QWidget):
         self._overview_request += 1
         request = self._overview_request
         store = self.store
-        self.enabled_status.setText("已启用" if self.enabled.isChecked() else "已关闭")
+        self.enabled_status.setText("Enabled" if self.enabled.isChecked() else "Disabled")
 
         def task():
             files = store.inventory()
@@ -1142,9 +1230,9 @@ class BackupPage(QWidget):
             try:
                 count, size, extra_directory, unassigned = future.result()
             except OSError as exc:
-                self.status.setText(f"无法读取备份概览\n{exc}")
+                self.status.setText(f"Could not read backup overview:\n{exc}")
                 return
-            self.count.setText(f"{count:,} 个文件")
+            self.count.setText(f"{count:,} files")
             if size >= 1_000_000_000:
                 self.size.setText(f"{size / 1_000_000_000:.2f} GB")
             elif size >= 1_000_000:
@@ -1167,15 +1255,15 @@ class BackupPage(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
     def _associate_legacy(self) -> None:
-        profile = getattr(mw.pm, "name", None) or "当前 Profile"
+        profile = getattr(mw.pm, "name", None) or "current profile"
         if not askUser(
-            f"旧版备份没有记录所属 Profile。确认这些备份来自「{profile}」后再关联。",
-            parent=self, defaultno=True, title="关联旧版备份",
+            f"Legacy backups do not record their profile. Confirm these backups belong to \"{profile}\" before linking.",
+            parent=self, defaultno=True, title="Link Legacy Backups",
         ):
             return
         try:
             if not self.store.associate_legacy():
-                raise OSError("旧版备份已关联到其他 Profile。")
+                raise OSError("Legacy backups are already linked to another profile.")
         except OSError as exc:
             showWarning(str(exc), parent=self)
             return
@@ -1188,7 +1276,7 @@ class BackupPage(QWidget):
         if self.selected_scope.isChecked():
             deck, field = self.deck_choice.currentText(), self.field_choice.currentText()
             if not (deck and field):
-                self.status.setText("请选择要还原的牌组和字段。")
+                self.status.setText("Please select a deck and audio field to restore.")
                 return
             rules = {deck: {"field_names": [field], "include_subdecks": self.include_subdecks.isChecked()}}
             scope = f"{deck} / {field}"
@@ -1205,55 +1293,59 @@ class BackupPage(QWidget):
 
         self._restoring = True
         self.restore_button.setEnabled(False)
-        self.status.setText("正在查找可还原的音频…")
+        self.status.setText("Scanning backups to restore…")
 
         def find():
-            inventory = store.inventory()
+            backups = store.inventory()
             if rules is None:
-                return set(inventory)
-            filenames = collect_existing_audio(col, {"deck_rules": rules})["files"]
-            names = {os.path.normcase(name): name for name in inventory}
-            return {names[key] for filename in filenames if (key := os.path.normcase(filename)) in names}
+                return set(backups), 0
+            rules_by_note, _ = rules_by_matching_note(col, rules)
+            files: set[str] = set()
+            for nid, note_rules in rules_by_note.items():
+                audio_from_note_rules(col.get_note(nid), note_rules, files)
+            names = {os.path.normcase(name): name for name in backups}
+            matched = {names[os.path.normcase(name)] for name in files if os.path.normcase(name) in names}
+            return matched, len(files) - len(matched)
 
         def found(future):
-            if self._closed:
-                return
-            if col is not mw.col:
-                self._restore_finished("Anki 集合已切换，请重新打开设置。")
+            if self._closed or col is not mw.col:
+                self._restore_finished("")
                 return
             try:
-                files = future.result()
+                matched, missing = future.result()
             except Exception as exc:
-                self._restore_finished(f"无法查找可还原的音频\n{exc}")
+                self._restore_finished(f"Scan failed:\n{exc}")
                 return
-            if not files:
-                self._restore_finished("这个范围没有可还原的备份。")
+            if not matched:
+                self._restore_finished("No matching original backups found in this scope.")
                 return
-            if not askUser(
-                f"在「{scope}」中找到 {len(files)} 个备份。还原会将原始音频写回当前 Profile，"
-                "并锁定这些音频的自动标准化。\n\n开始还原？",
-                parent=self, defaultno=True, title="还原原始音频",
-            ):
-                self._restore_finished("已取消还原。")
+            prompt = (
+                f"Restore {len(matched):,} original audio file(s) ({scope})?\n\n"
+                "Restored files will overwrite the normalized copies in Anki's media folder "
+                "and be locked against automatic processing."
+            )
+            if missing:
+                prompt += f"\n\n{missing:,} referenced file(s) have no backup and will be left unchanged."
+            if not askUser(prompt, parent=self, defaultno=True, title="Restore Originals"):
+                self._restore_finished("Restore cancelled.")
                 return
-            self.status.setText("正在还原原始音频…")
-            mw.taskman.run_in_background(lambda: store.restore(files), finished, uses_collection=False)
+            self.status.setText(f"Restoring {len(matched):,} original file(s)…")
+            mw.taskman.run_in_background(lambda: store.restore(matched), restored, uses_collection=False)
 
-        def finished(future):
+        def restored(future):
             try:
-                restored, errors = future.result()
-                message = f"已还原并锁定 {restored} 个音频文件。"
+                count, errors = future.result()
+                message = f"Restored {count:,} original audio file(s)."
                 if errors:
-                    message += f"\n{len(errors)} 个文件还原失败。\n" + "\n".join(errors[:5])
+                    message += f"\n\nFailed ({len(errors)}):\n" + "\n".join(errors[:8])
             except Exception as exc:
-                message = f"还原失败\n{exc}"
+                message = f"Restore failed:\n{exc}"
             if not self._closed:
                 self._restore_finished(message.splitlines()[0])
                 self.refresh()
             if col is mw.col:
                 showInfo(message, parent=mw)
 
-        # Restoration shares the collection executor with normalization so file writes are serialized.
         mw.taskman.run_in_background(find, found)
 
     def _restore_finished(self, message: str) -> None:
@@ -1268,45 +1360,48 @@ class BackupPage(QWidget):
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or mw)
-        self.setWindowTitle("SentenceAudio Loudness Normalizer")
-        self.setMinimumWidth(700)
-        self.resize(840, 540)
+        self.setWindowTitle("Audio Loudness Normalizer")
+        self.setMinimumWidth(680)
+        self.resize(780, 520)
         self._config = get_config()
         self._deck_names = all_deck_names()
-        self._field_names = all_field_names()
+        self._deck_field_cache: dict[tuple[str, bool], list[DeckFieldInfo]] = {}
         self._build_ui()
         self._load_values()
         self.preview.select_default_deck()
         self.backups.select_default_scope()
-        self._update_ffmpeg_status()
+
+    def _deck_fields(self, deck_name: str, include_subdecks: bool) -> list[DeckFieldInfo]:
+        key = (deck_name, include_subdecks)
+        if key not in self._deck_field_cache:
+            self._deck_field_cache[key] = discover_deck_fields(mw.col, deck_name, include_subdecks)
+        return self._deck_field_cache[key]
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs, 1)
-        self.tabs.addTab(self._general_page(), "常规设置")
-        advanced = self._advanced_page()
+        self.tabs.addTab(self._general_page(), "Settings")
         self.preview = AudioPreview(self)
-        self.tabs.addTab(self.preview, "音频试听")
-        self.tabs.addTab(advanced, "高级设置")
+        self.tabs.addTab(self.preview, "Preview")
         self.backups = BackupPage(self)
-        self.tabs.addTab(self.backups, "备份设置")
+        self.tabs.addTab(self.backups, "Backups")
         qconnect(self.tabs.currentChanged, lambda _index: self._tab_changed())
         qconnect(self.finished, lambda _result: self.preview.finish())
         qconnect(self.finished, lambda _result: self.backups.finish())
 
         buttons = QHBoxLayout()
         buttons.addStretch()
-        self.save_button = QPushButton("保存设置")
-        self.save_reprocess_button = QPushButton("保存设置并处理现有音频")
-        self.apply_button = QPushButton("应用设置")
-        self.cancel_button = QPushButton("取消")
+        self.save_button = QPushButton("Save")
+        self.save_reprocess_button = QPushButton("Save && Normalize Existing")
+        self.apply_button = QPushButton("Apply")
+        self.cancel_button = QPushButton("Cancel")
         for button in (self.save_button, self.save_reprocess_button, self.apply_button, self.cancel_button):
             button.setAutoDefault(button is self.save_button)
             buttons.addWidget(button)
         self.save_button.setDefault(True)
-        self.apply_button.setToolTip("保存当前设置并继续编辑。")
-        self.save_reprocess_button.setToolTip("保存设置并扫描现有音频，确认后开始处理。")
+        self.apply_button.setToolTip("Save current settings without closing this window.")
+        self.save_reprocess_button.setToolTip("Save settings and scan configured decks to normalize existing audio.")
         qconnect(self.save_button.clicked, self._save_only)
         qconnect(self.apply_button.clicked, self._save_config)
         qconnect(self.save_reprocess_button.clicked, self._save_and_process)
@@ -1321,151 +1416,112 @@ class SettingsDialog(QDialog):
     def _general_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        intro = QLabel("每个牌组可选择多个目标字段。单独配置的子牌组优先使用自己的设置。")
+        intro = QLabel("Select decks and audio fields to normalize to one consistent loudness. Field picker automatically filters to audio fields in each deck.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        self.rules_table = QTableWidget(0, 5)
-        self.rules_table.setHorizontalHeaderLabels(["目标牌组", "目标音频字段", "参考音频字段（选填）", "包含子牌组", ""])
+        self.rules_table = QTableWidget(0, 4)
+        self.rules_table.setHorizontalHeaderLabels(["Deck", "Audio Fields", "Subdecks", ""])
         self.rules_table.verticalHeader().hide()
         self.rules_table.verticalHeader().setDefaultSectionSize(34)
         self.rules_table.setMinimumHeight(170)
         header = self.rules_table.horizontalHeader()
-        for column in (0, 1, 2):
+        for column in (0, 1):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        for column in (3, 4):
+        for column in (2, 3):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.rules_table, 1)
 
-        add_deck = QPushButton("添加牌组")
+        add_deck = QPushButton("Add Deck")
+        add_deck.setAutoDefault(False)
         qconnect(add_deck.clicked, lambda: self._add_deck_row())
         layout.addWidget(add_deck, alignment=Qt.AlignmentFlag.AlignLeft)
 
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         layout.addLayout(form)
 
         self.lufs_edit = QLineEdit()
-        self.lufs_edit.setPlaceholderText("例如 -18")
-        add_parameter_row(form, "目标响度（LUFS）", self.lufs_edit, *LUFS_HELP)
+        self.lufs_edit.setPlaceholderText("e.g. -17")
+        lufs_container = QWidget()
+        lufs_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        lufs_box = QVBoxLayout(lufs_container)
+        lufs_box.setContentsMargins(0, 0, 0, 0)
+        lufs_box.setSpacing(4)
+        lufs_box.addWidget(self.lufs_edit)
+        lufs_box.addWidget(HintLabel(
+            "Target loudness for all selected audio fields (higher is louder, e.g. -16 is louder than -20). "
+            "Optimal True Peak (-1.5 dBTP), LRA (7.0 LU), Dual Mono, and parallel workers are applied automatically."
+        ))
+        form.addRow("Target Loudness (LUFS)", lufs_container)
 
-        self.auto_process = QCheckBox("新增或更新笔记音频时自动处理")
-        form.addRow(self.auto_process)
-        return page
+        self.auto_process = QCheckBox("Automatically normalize newly added or updated audio")
+        form.addRow("", self.auto_process)
 
-    def _advanced_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        form = QFormLayout()
-        layout.addLayout(form)
+        if not resolve_ffmpeg(self._config["ffmpeg_path"]):
+            warning = HintLabel("FFmpeg not found. Install FFmpeg (e.g. `brew install ffmpeg` on macOS) before normalizing.")
+            warning.setStyleSheet("color: #c0392b;")
+            form.addRow("", warning)
 
-        self.true_peak_spin, self.lra_spin, self.dual_mono = add_advanced_loudness_rows(form)
-
-        self.processing_workers = QComboBox()
-        self.processing_workers.addItem("自动", 0)
-        for count in range(1, MAX_WORKERS + 1):
-            self.processing_workers.addItem(str(count), count)
-        add_parameter_row(
-            form, "并行处理数", self.processing_workers,
-            "控制同时处理的音频文件数量。",
-            "自动模式根据 CPU 选择最多 4 路并行。复习时可以调低并行数，给其他任务留更多资源。",
-        )
-
-        ffmpeg_host = QWidget()
-        ffmpeg_row = QHBoxLayout(ffmpeg_host)
-        ffmpeg_row.setContentsMargins(0, 0, 0, 0)
-        self.ffmpeg_edit = QLineEdit()
-        self.ffmpeg_edit.setAccessibleName("FFmpeg 路径")
-        self.ffmpeg_edit.setPlaceholderText("自动查找 FFmpeg")
-        self.ffmpeg_browse = QPushButton("浏览…")
-        qconnect(self.ffmpeg_browse.clicked, self._browse_ffmpeg)
-        ffmpeg_row.addWidget(self.ffmpeg_edit, 1)
-        ffmpeg_row.addWidget(self.ffmpeg_browse)
-        add_parameter_row(
-            form, "FFmpeg 路径", ffmpeg_host,
-            "FFmpeg 负责处理音频。留空时自动查找。",
-            "先查找 PATH 中的 FFmpeg。macOS 还会检查 Homebrew 和 MacPorts 的常用目录。",
-        )
-
-        self.ffmpeg_status = HintLabel()
-        self.ffmpeg_status.setTextFormat(Qt.TextFormat.PlainText)
-        form.addRow("", self.ffmpeg_status)
-        qconnect(self.ffmpeg_edit.textChanged, lambda _text: self._update_ffmpeg_status())
-
-        layout.addStretch()
         return page
 
     def _add_deck_row(self, deck: str = "", rule: dict | None = None) -> None:
         rule = rule or {}
         row = self.rules_table.rowCount()
         self.rules_table.insertRow(row)
+
         combo = QComboBox()
         combo.setEditable(True)
         combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         combo.addItem("")
         combo.addItems(self._deck_names)
         combo.setCurrentText(deck)
-        combo.lineEdit().setPlaceholderText("选择牌组")
-        combo.setAccessibleName("目标牌组")
+        combo.lineEdit().setPlaceholderText("Select deck")
+        combo.setAccessibleName("Deck")
         self.rules_table.setCellWidget(row, 0, combo)
 
         fields = QPushButton()
+        fields.setAutoDefault(False)
         fields.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        fields.setAccessibleName("选择目标音频字段")
+        fields.setAccessibleName("Select audio fields")
         self._set_fields(fields, rule.get("field_names", []))
-        qconnect(fields.clicked, lambda: self._choose_fields(fields))
         self.rules_table.setCellWidget(row, 1, fields)
-
-        reference = QComboBox()
-        reference.setAccessibleName("参考音频字段")
-        reference.setToolTip("选择同一笔记中用于测量目标响度的音频字段。")
-        reference.addItem("使用目标响度", "")
-        reference_field = rule.get("reference_field", "")
-        names = dict.fromkeys([*self._field_names, reference_field])
-        for field in names:
-            if field:
-                reference.addItem(field, field)
-        reference.setCurrentIndex(reference.findData(reference_field))
-        self.rules_table.setCellWidget(row, 2, reference)
 
         subdecks = QTableWidgetItem()
         subdecks.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
         subdecks.setCheckState(Qt.CheckState.Checked if rule.get("include_subdecks") else Qt.CheckState.Unchecked)
-        self.rules_table.setItem(row, 3, subdecks)
+        self.rules_table.setItem(row, 2, subdecks)
 
-        remove = QPushButton("移除")
+        qconnect(fields.clicked, lambda: self._choose_fields(combo, fields, subdecks))
+
+        remove = QPushButton("Remove")
+        remove.setAutoDefault(False)
         qconnect(remove.clicked, lambda: self.rules_table.removeRow(self.rules_table.row(subdecks)))
-        self.rules_table.setCellWidget(row, 4, remove)
+        self.rules_table.setCellWidget(row, 3, remove)
 
     @staticmethod
     def _set_fields(button: QPushButton, field_names: list[str]) -> None:
-        summary = "、".join(field_names)
+        summary = ", ".join(field_names)
         button.setProperty("field_names", field_names)
-        button.setText(summary.replace("&", "&&") or "选择字段…")
+        button.setText(summary.replace("&", "&&") or "Select audio fields…")
         button.setToolTip(summary)
         button.setAccessibleDescription(summary)
 
-    def _choose_fields(self, button: QPushButton) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle("选择目标音频字段")
-        dialog.resize(380, 340)
-        layout = QVBoxLayout(dialog)
-        choices = QListWidget()
-        choices.setAccessibleName("目标音频字段")
-        selected = button.property("field_names")
-        for name in dict.fromkeys([*self._field_names, *selected]):
-            item = QListWidgetItem(name, choices)
-            item.setCheckState(Qt.CheckState.Checked if name in selected else Qt.CheckState.Unchecked)
-        layout.addWidget(choices)
+    def _resolve_deck_name(self, raw: str) -> str | None:
+        deck_names = {deck.casefold(): deck for deck in self._deck_names}
+        return deck_names.get(raw.strip().casefold())
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        qconnect(buttons.accepted, dialog.accept)
-        qconnect(buttons.rejected, dialog.reject)
-        layout.addWidget(buttons)
+    def _choose_fields(self, deck_combo: QComboBox, button: QPushButton, subdecks_item: QTableWidgetItem) -> None:
+        deck = self._resolve_deck_name(deck_combo.currentText())
+        if not deck:
+            showWarning("Please select a valid deck first so its audio fields can be detected.", parent=self)
+            return
+        include_subdecks = subdecks_item.checkState() == Qt.CheckState.Checked
+        field_infos = self._deck_fields(deck, include_subdecks)
+        selected = list(button.property("field_names") or [])
+        dialog = FieldPickerDialog(deck, field_infos, selected, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            items = (choices.item(index) for index in range(choices.count()))
-            self._set_fields(button, [item.text() for item in items if item.checkState() == Qt.CheckState.Checked])
+            self._set_fields(button, dialog.selected_fields())
         dialog.deleteLater()
 
     def _load_values(self) -> None:
@@ -1477,73 +1533,42 @@ class SettingsDialog(QDialog):
             self.lufs_edit.setText("")
         else:
             self.lufs_edit.setText(str(self._config["target_lufs"]))
-        self.true_peak_spin.setValue(self._config["true_peak"])
-        self.lra_spin.setValue(self._config["target_lra"])
-        self.dual_mono.setChecked(self._config["dual_mono"])
-        self.processing_workers.setCurrentIndex(self.processing_workers.findData(self._config["processing_workers"]))
         self.auto_process.setChecked(self._config["auto_process_new_audio"])
         self.backups.enabled.setChecked(self._config["backup_originals"])
-        ffmpeg_path = self._config["ffmpeg_path"]
-        self.ffmpeg_edit.setText("" if ffmpeg_path == "ffmpeg" else ffmpeg_path)
-
-    def _browse_ffmpeg(self) -> None:
-        current = self.ffmpeg_edit.text().strip()
-        start_dir = ""
-        if current:
-            path = Path(os.path.expandvars(os.path.expanduser(current)))
-            if path.exists():
-                start_dir = str(path.parent)
-        filename, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择 ffmpeg 可执行文件",
-            start_dir,
-            "Executable (*.exe);;All files (*)" if os.name == "nt" else "All files (*)",
-        )
-        if filename:
-            self.ffmpeg_edit.setText(filename)
-
-    def _update_ffmpeg_status(self) -> None:
-        resolved = resolve_ffmpeg(self.ffmpeg_edit.text())
-        self.ffmpeg_status.setText(f"已找到 {resolved}" if resolved else "未找到 FFmpeg。可点击「浏览…」选择可执行文件。")
 
     def _read_deck_rules(self) -> dict:
-        deck_names = {deck.casefold(): deck for deck in self._deck_names}
         rules = {}
         for row in range(self.rules_table.rowCount()):
             deck_text = self.rules_table.cellWidget(row, 0).currentText().strip()
-            field_names = self.rules_table.cellWidget(row, 1).property("field_names")
-            reference_field = self.rules_table.cellWidget(row, 2).currentData()
-            if not (deck_text or field_names or reference_field):
+            field_names = list(self.rules_table.cellWidget(row, 1).property("field_names") or [])
+            if not (deck_text or field_names):
                 continue
-            deck = deck_names.get(deck_text.casefold())
+            deck = self._resolve_deck_name(deck_text)
             if not deck or not field_names:
-                raise ValueError(f"第 {row + 1} 行请选择有效牌组和至少一个目标音频字段。")
+                raise ValueError(f"Row {row + 1}: please select a valid deck and at least one audio field.")
             if deck in rules:
-                raise ValueError(f"牌组已重复添加 · {deck}")
-            if reference_field in field_names:
-                raise ValueError(f"第 {row + 1} 行请选择不同的目标音频字段与参考音频字段。")
+                raise ValueError(f"Duplicate deck configured: {deck}")
             rules[deck] = {
                 "field_names": field_names,
-                "reference_field": reference_field,
-                "include_subdecks": self.rules_table.item(row, 3).checkState() == Qt.CheckState.Checked,
+                "include_subdecks": self.rules_table.item(row, 2).checkState() == Qt.CheckState.Checked,
             }
         if not rules:
-            raise ValueError("请在常规设置中选择至少一个牌组和它的目标音频字段。")
+            raise ValueError("Please configure at least one deck and its audio fields.")
         return rules
 
     def _audio_settings(self) -> dict:
         try:
             target_lufs = float(self.lufs_edit.text().strip())
         except ValueError:
-            raise ValueError("请输入 -70 到 -5 之间的目标响度（LUFS）。") from None
+            raise ValueError("Please enter a target loudness between -70 and -5 LUFS.") from None
         if not -70.0 <= target_lufs <= -5.0:
-            raise ValueError("请输入 -70 到 -5 之间的目标响度（LUFS）。")
+            raise ValueError("Please enter a target loudness between -70 and -5 LUFS.")
         return {
             "target_lufs": target_lufs,
-            "true_peak": float(self.true_peak_spin.value()),
-            "target_lra": float(self.lra_spin.value()),
-            "dual_mono": self.dual_mono.isChecked(),
-            "ffmpeg_path": self.ffmpeg_edit.text().strip() or "ffmpeg",
+            "true_peak": self._config["true_peak"],
+            "target_lra": self._config["target_lra"],
+            "dual_mono": self._config["dual_mono"],
+            "ffmpeg_path": self._config["ffmpeg_path"],
         }
 
     def _save_config(self) -> bool:
@@ -1560,11 +1585,11 @@ class SettingsDialog(QDialog):
             "deck_rules": rules,
             "auto_process_new_audio": self.auto_process.isChecked(),
             "backup_originals": self.backups.enabled.isChecked(),
-            "processing_workers": self.processing_workers.currentData(),
         }
         write_config(config)
         self._config = config
-        tooltip(f'已保存 {len(config["deck_rules"])} 个牌组的设置。', period=2500)
+        count = len(config["deck_rules"])
+        tooltip(f'Saved settings for {count} {"deck" if count == 1 else "decks"}.', period=2500)
         return True
 
     def _save_only(self) -> None:
@@ -1591,55 +1616,48 @@ def open_settings_dialog() -> None:
 def show_status() -> None:
     config = get_config()
     ffmpeg = resolve_ffmpeg(config["ffmpeg_path"])
-    media_dir = mw.col.media.dir() if mw.col is not None else "（未打开集合）"
-    backup_dir = backup_store_for(mw.col).backup_dir if mw.col is not None else "（未打开集合）"
+    media_dir = mw.col.media.dir() if mw.col is not None else "(No collection open)"
+    backup_dir = backup_store_for(mw.col).backup_dir if mw.col is not None else "(No collection open)"
 
     deck_rows = []
     for deck, rule in config["deck_rules"].items():
-        name = deck or "未选择牌组"
+        name = deck or "(No deck selected)"
         if rule["include_subdecks"]:
-            name += "（含子牌组）"
-        fields = "、".join(rule["field_names"]) or "未选择目标音频字段"
-        if rule["reference_field"]:
-            fields += f'（参考 {rule["reference_field"]}）'
-        deck_rows.append(f"{name}：{fields}")
-    lufs_text = (
-        f'{config["target_lufs"]:.1f} LUFS'
-        if config["target_lufs"] is not None
-        else "未设置"
-    )
+            name += " (incl. subdecks)"
+        fields = ", ".join(rule["field_names"]) or "(No fields selected)"
+        deck_rows.append(f"{name}: {fields}")
+    lufs_text = f'{config["target_lufs"]:.1f} LUFS' if config["target_lufs"] is not None else "Not set"
 
     showInfo(
-        "SentenceAudio Loudness Normalizer\n\n"
-        + ("\n".join(deck_rows) or "未设置目标牌组")
-        + f'\n\n备用响度：{lufs_text}\n'
-        f'True Peak：{config["true_peak"]:.1f} dBTP\n'
-        f'自动处理新音频：{"开启" if config["auto_process_new_audio"] else "关闭"}\n'
-        f'FFmpeg：{ffmpeg or "未找到"}\n\n'
-        f'媒体目录：{media_dir}\n'
-        f'原始音频备份：{backup_dir}'
+        "Audio Loudness Normalizer\n\n"
+        + ("\n".join(deck_rows) or "No decks configured")
+        + f'\n\nTarget Loudness: {lufs_text}\n'
+        f'Auto-normalize new audio: {"On" if config["auto_process_new_audio"] else "Off"}\n'
+        f'FFmpeg: {ffmpeg or "Not found"}\n\n'
+        f'Media folder: {media_dir}\n'
+        f'Original backups: {backup_dir}'
     )
 
 
 def setup_menu() -> None:
-    menu = QMenu("SentenceAudio 响度", mw)
+    menu = QMenu("Audio Loudness", mw)
     mw.form.menuTools.addMenu(menu)
 
-    settings_action = QAction("设置…", mw)
+    settings_action = QAction("Settings…", mw)
     qconnect(settings_action.triggered, open_settings_dialog)
     menu.addAction(settings_action)
 
-    process_action = QAction("批量处理现有音频…", mw)
+    process_action = QAction("Normalize Existing Audio…", mw)
     qconnect(process_action.triggered, process_existing_now)
     menu.addAction(process_action)
 
-    progress_action = QAction("查看处理进度", mw)
+    progress_action = QAction("Show Progress", mw)
     qconnect(progress_action.triggered, show_processing_progress)
     menu.addAction(progress_action)
 
     menu.addSeparator()
 
-    status_action = QAction("查看当前状态", mw)
+    status_action = QAction("Show Status", mw)
     qconnect(status_action.triggered, show_status)
     menu.addAction(status_action)
 

@@ -62,7 +62,7 @@ def run_filter(
             returncode = process.returncode
     check_cancelled(cancel)
     if returncode != 0:
-        raise RuntimeError("\n".join(stderr.strip().splitlines()[-6:]) or "FFmpeg 音频处理失败。")
+        raise RuntimeError("\n".join(stderr.strip().splitlines()[-6:]) or "FFmpeg audio processing failed.")
     return stderr
 
 
@@ -80,7 +80,7 @@ def measure_audio(ffmpeg: str, source: Path, config: dict, *, cancel: Event | No
         stderr = run_filter(ffmpeg, source, prefix + audio_filter, cancel=cancel)
         match = re.search(r'\{\s*"input_i".*?\}', stderr, flags=re.DOTALL)
         if not match:
-            raise RuntimeError("无法从 FFmpeg 读取响度分析结果。")
+            raise RuntimeError("Could not parse loudness statistics from FFmpeg output.")
         return json.loads(match[0])
 
     measured = read_stats()
@@ -115,7 +115,7 @@ def normalize_audio(ffmpeg: str, source: Path, output: Path, config: dict, *, ca
     measured, repeated = measure_audio(ffmpeg, source, filter_config, cancel=cancel)
     input_lufs = float(measured["input_i"])
     if not math.isfinite(input_lufs):
-        raise RuntimeError("源音频太安静或没有可测的响度。")
+        raise RuntimeError("Source audio is too quiet or has no measurable loudness.")
 
     gain = target - input_lufs
 
@@ -171,5 +171,5 @@ def normalize_audio(ffmpeg: str, source: Path, output: Path, config: dict, *, ca
             candidate.unlink(missing_ok=True)
 
     if actual_peak > peak_ceiling or not math.isfinite(actual):
-        raise RuntimeError("导出音频超过 True Peak 上限或无法测量，已保留处理前的文件。")
+        raise RuntimeError("Normalized audio exceeded True Peak ceiling or could not be measured; original kept.")
     return actual
