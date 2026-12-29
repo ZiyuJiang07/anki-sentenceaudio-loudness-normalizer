@@ -32,13 +32,97 @@ class BackupStore:
     def __init__(self, user_files: Path, media_dir: Path):
         self.media_dir = media_dir.resolve()
         self.profile_key = sha256(os.path.normcase(str(self.media_dir)).encode("utf-8")).hexdigest()[:24]
-        self.profile_dir = user_files / "profiles" / self.profile_key
+        self.profiles_root = user_files / "profiles"
+        self.profile_dir = self.profiles_root / self.profile_key
         self.profile_backup_dir = self.profile_dir / "original_sentence_audio"
         self.state_file = self.profile_dir / "normalized_state.json"
+        self.meta_file = self.profile_dir / "profile_meta.json"
         self.lock_dir = self.profile_dir / "restore_locks"
         self.legacy_dir = user_files / "original_sentence_audio"
         self.legacy_state = user_files / "normalized_state.json"
         self.legacy_owner = user_files / "legacy_backup_profile.txt"
+
+    @staticmethod
+    def _has_profile_data(directory: Path) -> bool:
+        if not directory.is_dir():
+            return False
+        if (directory / "normalized_state.json").is_file():
+            return True
+        for sub in ("original_sentence_audio", "restore_locks"):
+            sub_dir = directory / sub
+            if sub_dir.is_dir():
+                try:
+                    if any(p.is_file() and not p.name.startswith(".") for p in sub_dir.iterdir()):
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    @staticmethod
+    def _read_profile_name(directory: Path) -> str | None:
+        meta_path = directory / "profile_meta.json"
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        name = data.get("profile_name") if isinstance(data, dict) else None
+        return name.strip() if isinstance(name, str) and name.strip() else None
+
+    def record_profile_name(self, profile_name: str) -> None:
+        clean = profile_name.strip()
+        if not clean or not self.profile_dir.is_dir():
+            return
+        if self._read_profile_name(self.profile_dir) == clean:
+            return
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.profile_dir, delete=False) as output:
+                temporary = Path(output.name)
+            try:
+                temporary.write_text(
+                    json.dumps({"profile_name": clean}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(temporary, self.meta_file)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def auto_migrate_profile(self, *, profile_name: str | None = None, single_profile: bool = False) -> bool:
+        """Relocate existing profile state/backups when the media folder path changes (e.g. new computer/OS)."""
+        if self._has_profile_data(self.profile_dir) or not self.profiles_root.is_dir():
+            return False
+        if not MEDIA_WRITE_LOCK.acquire(blocking=False):
+            return False
+        try:
+            if self._has_profile_data(self.profile_dir):
+                return False
+            candidates = [
+                entry for entry in self.profiles_root.iterdir()
+                if entry != self.profile_dir and self._has_profile_data(entry)
+            ]
+            if not candidates:
+                return False
+
+            target_candidate: Path | None = None
+            clean_name = profile_name.strip() if isinstance(profile_name, str) and profile_name.strip() else None
+            if clean_name:
+                name_matches = [entry for entry in candidates if self._read_profile_name(entry) == clean_name]
+                if len(name_matches) == 1:
+                    target_candidate = name_matches[0]
+            if target_candidate is None and single_profile and len(candidates) == 1:
+                target_candidate = candidates[0]
+            if target_candidate is None:
+                return False
+
+            if self.profile_dir.exists():
+                shutil.rmtree(self.profile_dir)
+            target_candidate.rename(self.profile_dir)
+            return True
+        except OSError:
+            return False
+        finally:
+            MEDIA_WRITE_LOCK.release()
 
     def _legacy_owner_key(self) -> str | None:
         try:

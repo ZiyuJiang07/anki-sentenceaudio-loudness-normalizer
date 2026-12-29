@@ -136,8 +136,16 @@ def write_config(config: dict) -> None:
 
 def backup_store_for(col: Collection) -> BackupStore:
     store = BackupStore(USER_FILES_DIR, Path(col.media.dir()))
-    if store.legacy_unassigned() and len(mw.pm.profiles()) == 1:
+    try:
+        single_profile = len(mw.pm.profiles()) == 1
+    except Exception:
+        single_profile = False
+    profile_name = getattr(mw.pm, "name", None)
+    store.auto_migrate_profile(profile_name=profile_name, single_profile=single_profile)
+    if store.legacy_unassigned() and single_profile:
         store.associate_legacy()
+    if isinstance(profile_name, str) and profile_name.strip():
+        store.record_profile_name(profile_name)
     return store
 
 
